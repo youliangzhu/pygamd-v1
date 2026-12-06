@@ -2,29 +2,30 @@
 PYGAMD - Python GPU-Accelerated Molecular Dynamics Software
 VERSION 1
 COPYRIGHT
-	PYGAMD Copyright (c) (2021) You-Liang Zhu, Zhong-Yuan Lu
+	PYGAMD Copyright (c) (2025) You-Liang Zhu
 LICENSE
-	This program is a free software: you can redistribute it and/or 
-	modify it under the terms of the GNU General Public License. 
-	This program is distributed in the hope that it will be useful, 
+	This program is a free software: you can redistribute it and/or
+	modify it under the terms of the GNU General Public License.
+	This program is distributed in the hope that it will be useful,
 	but WITHOUT ANY WARRANTY; without even the implied warranty of
-	MERCHANT ABILITY or FITNESS FOR A PARTICULAR PURPOSE. 
+	MERCHANT ABILITY or FITNESS FOR A PARTICULAR PURPOSE.
 	See the General Public License v3 for more details.
 	You should have received a copy of the GNU General Public License
 	along with this program. If not, see <http://www.gnu.org/licenses/>.
 DISCLAIMER
-	The authors of PYGAMD do not guarantee that this program and its 
-	derivatives are free from error. In no event shall the copyright 
-	holder or contributors be liable for any indirect, incidental, 
-	special, exemplary, or consequential loss or damage that results 
-	from its use. We also have no responsibility for providing the 
+	The authors of PYGAMD do not guarantee that this program and its
+	derivatives are free from error. In no event shall the copyright
+	holder or contributors be liable for any indirect, incidental,
+	special, exemplary, or consequential loss or damage that results
+	from its use. We also have no responsibility for providing the
 	service of functional extension of this program to general users.
-USER OBLIGATION 
-	If any results obtained with PYGAMD are published in the scientific 
-	literature, the users have an obligation to distribute this program 
-	and acknowledge our efforts by citing the paper "Y.-L. Zhu, H. Liu, 
-	Z.-W. Li, H.-J. Qian, G. Milano, and Z.-Y. Lu, J. Comput. Chem. 2013,
-	34, 2197-2211" in their article.
+USER OBLIGATION
+	If any results obtained with PyGAMD are published in the scientific
+	literature, the users have an obligation to distribute this program
+	and acknowledge our efforts by citing the paper "J. Xu, S. Guo, M. Zhen,
+	Z. Yu, Y. Zhu, G. Milano, and Z. Lu, PyGAMD: Python graphics processing
+	unit accelerated molecular dynamics software, MGE Adv. 2025, 3, e70019"
+	in their article.
 CORRESPONDENCE
 	Dr. You-Liang Zhu
 	Email: ylzhu@pygamd.com
@@ -33,8 +34,8 @@ CORRESPONDENCE
 # -----------------------------------------------------------------------------
 # CuPy-native MVP public integration entry.
 #
-# Supported CuPy-native integrators are NVT, NVE, and BD, implemented through
-# integrations.nvt / nve / bd.  Legacy Numba integrators are not part
+# Supported CuPy-native integrators include NVT, NVE, NPTMTK, and BD through
+# integrations.nvt / nve / npt / bd. Legacy Numba integrators are not part
 # of the eager-graph primary route.
 #
 # User entries:
@@ -81,6 +82,28 @@ class nve:
 		self.name = "integration"
 		self.subname = "nve"
 
+class npt:
+	def __init__(self, info, group, method, tau=0.5, tauP=1.0, temperature=1.0, pressure=1.0, thermo_group=None, thermo_all=None):
+		if method != "mtk":
+			raise ValueError("integration.npt supports method='mtk'")
+		ci = _comp_info(info, group) if thermo_group is None else thermo_group
+		all_ci = _comp_info(info, "all") if thermo_all is None else thermo_all
+		if ci.group != group:
+			raise ValueError("NPTMTK thermo_group must match the integration group")
+		self.data = integrations.npt.mtk(info, ci, all_ci, temperature, pressure, tau, tauP)
+		self.name, self.subname = "integration", "npt_mtk"
+		
+	def setT(self, value):
+		self.data.setT(value)
+
+	def setP(self, value):
+		self.data.setP(value)
+
+	def setTau(self, value):
+		self.data.setTau(value)
+
+	def setTauP(self, value):
+		self.data.setTauP(value)
 
 class gwvv:
 	"""Minimal Groot-Warren DPD velocity-Verlet integrator (CuPy RawKernel).

@@ -219,3 +219,45 @@ def load_template(name: str, raw: dict, config: dict) -> TemplateSpec:
         fit_mode=fit_mode,
         smiles=smiles,
     )
+
+
+def load_mol2_graph_template(name, cfg, base):
+    import json
+    import re
+    from multiscale.core.records import file_hash
+    from .cg_xml import read_native_graph as read_xml
+    from multiscale.core.mol2 import read_mol2, read_heavy_mapping
+    path = (base / cfg['mol2']).resolve()
+    atoms, bonds = read_mol2(path)
+    cg = read_xml(base / cfg['cg'])
+    groups = read_heavy_mapping(base / cfg['mapping'], atoms)
+    if len(groups) != len(cg['types']):
+        raise ValueError('Source mapping / CG template count mismatch')
+    heavy = {i for i,a in atoms.items() if a['element'] not in {'H','D','T'}}
+    owner = {a: k for k,g in enumerate(groups) for a in g}
+    adjacency = {i: [] for i in atoms}
+    for a,b,_ in bonds:
+        adjacency[a].append(b); adjacency[b].append(a)
+    for i in set(atoms) - heavy:
+        if len(adjacency[i]) != 1 or adjacency[i][0] not in owner:
+            raise ValueError('Explicit hydrogen/marker must have one heavy parent')
+        owner[i] = owner[adjacency[i][0]]
+    aromatic_edges = set()
+    for ring in cfg.get('aromatic_rings', []):
+        aromatic_edges.update(tuple(sorted((ring[k], ring[(k+1) % len(ring)]))) for k in range(len(ring)))
+    normalized = []
+    for a,b,order in bonds:
+        order = cfg.get('source_order_replacements', {}).get(order, order)
+        if tuple(sorted((a,b))) in aromatic_edges:
+            order = 'ar'
+        normalized.append((a,b,order))
+    provenance = {k: file_hash(base/cfg[k]) for k in ('mol2','cg','mapping')}
+    if 'chemistry' in cfg:
+        declaration = json.loads((base/cfg['chemistry']).read_text(encoding='utf-8'))
+        if not isinstance(declaration,dict) or not declaration:
+            raise ValueError('Empty/invalid source chemistry declaration')
+        provenance['chemistry'] = {'sha256':file_hash(base/cfg['chemistry']), 'declaration':declaration}
+    return {'name': name, 'config': cfg, 'atoms': atoms, 'bonds': normalized, 'source_bonds': bonds,
+            'groups': groups, 'owner': owner, 'cg': cg, 'provenance': provenance}
+
+

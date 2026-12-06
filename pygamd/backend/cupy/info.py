@@ -1,4 +1,36 @@
 '''
+PYGAMD - Python GPU-Accelerated Molecular Dynamics Software
+VERSION 1
+COPYRIGHT
+	PYGAMD Copyright (c) (2025) You-Liang Zhu
+LICENSE
+	This program is a free software: you can redistribute it and/or
+	modify it under the terms of the GNU General Public License.
+	This program is distributed in the hope that it will be useful,
+	but WITHOUT ANY WARRANTY; without even the implied warranty of
+	MERCHANT ABILITY or FITNESS FOR A PARTICULAR PURPOSE.
+	See the General Public License v3 for more details.
+	You should have received a copy of the GNU General Public License
+	along with this program. If not, see <http://www.gnu.org/licenses/>.
+DISCLAIMER
+	The authors of PYGAMD do not guarantee that this program and its
+	derivatives are free from error. In no event shall the copyright
+	holder or contributors be liable for any indirect, incidental,
+	special, exemplary, or consequential loss or damage that results
+	from its use. We also have no responsibility for providing the
+	service of functional extension of this program to general users.
+USER OBLIGATION
+	If any results obtained with PyGAMD are published in the scientific
+	literature, the users have an obligation to distribute this program
+	and acknowledge our efforts by citing the paper "J. Xu, S. Guo, M. Zhen,
+	Z. Yu, Y. Zhu, G. Milano, and Z. Lu, PyGAMD: Python graphics processing
+	unit accelerated molecular dynamics software, MGE Adv. 2025, 3, e70019"
+	in their article.
+CORRESPONDENCE
+	Dr. You-Liang Zhu
+	Email: ylzhu@pygamd.com
+
+
 CuPy-native particle device-data layer (MVP-1 / CuInfo).
 
 `CuInfo` is the single owner of the dynamics main-line particle data on the GPU.
@@ -62,7 +94,7 @@ class CuTopology:
     consume the *index-based* arrays.
     '''
 
-    _MEMBERS = {"bond": 2, "angle": 3, "dihedral": 4, "vsite": 4}
+    _MEMBERS = {"pair": 2, "bond": 2, "angle": 3, "dihedral": 4, "vsite": 4}
 
     def __init__(self, cp, kind, entries, npa, rtag_host):
         self._cp = cp
@@ -83,6 +115,13 @@ class CuTopology:
                         "Error! %s entry %d references particle tag %d outside "
                         "[0, %d)." % (kind, i, t, npa))
                 host_tags[i, j] = t
+        if kind == "pair":
+            seen = set()
+            for a, b in host_tags:
+                key = tuple(sorted((int(a), int(b))))
+                if a == b or key in seen:
+                    raise ValueError("Explicit pair topology contains a self or duplicate pair: %s" % (key,))
+                seen.add(key)
         self.host_type = host_type
         self.host_tags = host_tags
         self.host_indices = self._tags_to_indices(host_tags, rtag_host)

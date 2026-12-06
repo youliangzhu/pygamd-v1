@@ -339,3 +339,44 @@ def apply_reactions(molecule, coords: list, instances: list[dict], reaction_temp
         molecule.RemoveAtom(atom_idx)
         coords.pop(atom_idx)
     return molecule, coords
+
+
+def apply_port_edits(atoms, bonds, index, ports, events, add_bond):
+    """Apply explicit symbolic port edits with deterministic atom transfer.
+
+    Rules and role-to-source-atom bindings are data. This executor has no
+    knowledge of polymer names, recipes, source directories or atom counts.
+    """
+    ledger=[]; geometry_events=[]
+    for event in sorted(events,key=lambda e:(e['right'],e['left'])):
+        rule=event['rule']; refs={}
+        for side in ('left','right'):
+            p=ports[event[side+'_port']]
+            for role,value in p['config']['roles'].items():
+                refs[side+'.'+role]=[index[p['instance'],str(v)] for v in value] if isinstance(value,list) else index[p['instance'],str(value)]
+        for key,selection in rule.get('select',{}).items():
+            parent=refs[selection['bonded_to']]
+            candidates=[i for i in refs[selection['from']] if tuple(sorted((i,parent))) in bonds]
+            if not candidates:
+                raise ValueError('Reaction has no remaining declared transferable atom')
+            refs[key]=min(candidates,key=lambda i:atoms[i]['source_atom_id'])
+        for key,element in rule.get('elements',{}).items():
+            if atoms[refs[key]]['element'] != element:
+                raise ValueError('Reaction atom role/element mismatch')
+        for a,b,order in rule.get('require_bonds',[]) + rule.get('remove_bonds',[]):
+            if bonds.get(tuple(sorted((refs[a],refs[b]))),{}).get('order') != order:
+                raise ValueError('Reaction bond precondition failed')
+        removed=[]; added=[]
+        for a,b,order in rule.get('remove_bonds',[]):
+            i,j=refs[a],refs[b]; del bonds[tuple(sorted((i,j)))]; removed.append([i,j,order])
+        for a,b,order in rule.get('add_bonds',[]):
+            i,j=refs[a],refs[b]; add_bond(i,j,order,'declared_reaction'); added.append([i,j,order])
+        for role,label in rule.get('geometry_classes',{}).items():
+            atoms[refs[role]]['geometry_class']=label
+        geo={}
+        for kind,rows in rule.get('geometry',{}).items():
+            geo[kind]=[{**row,'atoms':[refs[r] for r in row['atoms']]} for row in rows]
+        geometry_events.append(geo)
+        ledger.append({'event_id':len(ledger)+1,'rule':rule['id'],'cg_beads':[event['left'],event['right']],
+                       'port_names':[event['left_port'][1],event['right_port'][1]],'roles':refs,'deleted_bonds':removed,'added_bonds':added})
+    return ledger, geometry_events

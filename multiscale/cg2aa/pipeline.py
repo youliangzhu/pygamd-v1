@@ -243,7 +243,15 @@ def _output_fragments(config: dict, molecule, coords: list[np.ndarray]):
     return [(molecule, coords)]
 
 
-def run_pipeline(config_file: str | Path) -> dict:
+def run_pipeline(config_file: str | Path, **options) -> dict:
+    # The public pipeline owns both supported template input representations.
+    # There are no material-name dispatches or external algorithm fallbacks.
+    document = json.loads(Path(config_file).read_text(encoding="utf-8"))
+    if "assembly" in document:
+        from .template_pipeline import run
+        return run(config_file, document, **options)
+    if options:
+        raise ValueError("Runtime stage overrides require a declared template-graph configuration")
     config = load_pipeline_config(config_file)
     cg = read_cg_xml(resolve_path(config, config["xml"]))
     units = config.get("units", {})

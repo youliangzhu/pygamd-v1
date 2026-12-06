@@ -1,13 +1,14 @@
-"""Small GROMACS text-file readers used by native multiscale workflows.
-
-The scope is intentionally limited to text artifacts that are useful during
-Single-frame AA structure mapping from GROMACS ``.gro`` coordinates.  Binary ``.tpr``
-and ``.xtc`` files remain outside this module.
-"""
+"""Read AA coordinates and topology metadata directly from GROMACS text files."""
 from __future__ import annotations
 
 from dataclasses import dataclass
+from itertools import cycle
+import math
 from pathlib import Path
+
+from multiscale.core.gromacs_text import topology_lines
+
+from .model import MappingSpec
 
 
 @dataclass(frozen=True)
@@ -29,6 +30,114 @@ class GroFrame:
     atoms: list[GroAtom]
     box: tuple[float, float, float] | None
     box_raw: tuple[float, ...] | None = None
+
+
+@dataclass(frozen=True)
+class AAAtom:
+    name: str
+    mass: float
+    charge: float
+
+
+@dataclass(frozen=True)
+class AATopology:
+    name: str
+    atoms: tuple[AAAtom, ...]
+    molecules: int
+    sources: tuple[Path, ...]
+
+    @property
+    def atoms_per_molecule(self) -> int:
+        return len(self.atoms)
+
+    @property
+    def total_atoms(self) -> int:
+        return self.molecules * self.atoms_per_molecule
+
+    def source_report(self) -> dict[str, str | list[str]]:
+        return {
+            "reader": "gromacs_top_text",
+            "topology_path": str(self.sources[0]),
+            "includes": [str(path) for path in self.sources[1:]],
+        }
+
+    def validate_gro(self, frame: GroFrame) -> None:
+        if frame.natoms != self.total_atoms:
+            raise ValueError(f"AA topology expands to {self.total_atoms} atoms; GRO has {frame.natoms}")
+        if frame.box is None or any(not math.isfinite(length) or length <= 0 for length in frame.box):
+            raise ValueError("AA GRO must provide finite, positive box lengths")
+        for coordinate, atom in zip(frame.atoms, cycle(self.atoms)):
+            if coordinate.atom_name != atom.name[:5]:
+                raise ValueError(
+                    f"AA atom order differs at GRO record {coordinate.index}: "
+                    f"topology {atom.name!r}, GRO {coordinate.atom_name!r}"
+                )
+
+    def validate_mapping(self, mapping: MappingSpec) -> None:
+        if not mapping.beads:
+            raise ValueError("AA-to-CG mapping does not define any beads")
+        for bead in mapping.beads:
+            indices = bead.atom_indices_1based
+            if not indices or min(indices) < 1 or max(indices) > self.atoms_per_molecule:
+                raise ValueError(
+                    f"Bead {bead.name!r} must refer to atoms 1 through {self.atoms_per_molecule} "
+                    f"in AA molecule {self.name!r}"
+                )
+
+
+def read_aa_topology(path: str | Path) -> AATopology:
+    """Read one repeated AA molecule template and its system composition."""
+    path = Path(path)
+    if path.suffix.lower() != ".top":
+        raise ValueError(f"Expected an AA system topology (.top): {path}")
+    sources: list[Path] = []
+    atomtypes = {}
+    templates = {}
+    composition: dict[str, int] = {}
+    section, template = "", None
+    for content, _, where in topology_lines(path, sources):
+        if content.startswith("[") and content.endswith("]"):
+            section = content[1:-1].strip().lower()
+            continue
+        row = content.split()
+        if section == "atomtypes":
+            atomtypes[row[0]] = row
+        elif section == "moleculetype":
+            if len(row) != 2 or row[0] in templates:
+                raise ValueError(f"Invalid or repeated AA molecule type: {where}")
+            template = templates[row[0]] = []
+        elif section == "atoms":
+            if template is None:
+                raise ValueError(f"AA atom list without a molecule type: {where}")
+            template.append((row, where))
+        elif section == "molecules":
+            if len(row) != 2:
+                raise ValueError(f"Invalid AA system composition: {where}")
+            count = int(row[1])
+            if count < 0:
+                raise ValueError(f"Negative molecule count: {where}")
+            if count:
+                composition[row[0]] = composition.get(row[0], 0) + count
+
+    if len(composition) != 1:
+        raise ValueError("AA-to-CG text topology mapping requires one repeated molecule type in [ molecules ]")
+    name, molecules = next(iter(composition.items()))
+    if not templates.get(name):
+        raise ValueError(f"No AA atom template defined for {name!r}")
+
+    atoms = []
+    for index, (row, where) in enumerate(templates[name], 1):
+        if not 6 <= len(row) <= 11 or int(row[0]) != index:
+            raise ValueError(f"AA atom indices must be consecutive and start at 1: {where}")
+        defaults = atomtypes.get(row[1], [])
+        if len(row) < 8 and (len(defaults) not in (6, 7, 8) or defaults[-3] not in {"A", "N", "S", "B", "V", "D"}):
+            raise ValueError(f"Missing AA mass or charge for atom type {row[1]!r}: {where}")
+        mass = float(row[7] if len(row) >= 8 else defaults[-5])
+        charge = float(row[6] if len(row) >= 7 else defaults[-4])
+        if not math.isfinite(mass) or mass < 0 or not math.isfinite(charge):
+            raise ValueError(f"Invalid AA mass or charge: {where}")
+        atoms.append(AAAtom(name=row[4], mass=mass, charge=charge))
+    return AATopology(name, tuple(atoms), molecules, tuple(sources))
 
 
 def _parse_gro_atom_line(line: str, index: int) -> GroAtom:

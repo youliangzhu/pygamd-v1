@@ -2,29 +2,30 @@
 PYGAMD - Python GPU-Accelerated Molecular Dynamics Software
 VERSION 1
 COPYRIGHT
-	PYGAMD Copyright (c) (2021) You-Liang Zhu, Zhong-Yuan Lu
+	PYGAMD Copyright (c) (2025) You-Liang Zhu
 LICENSE
-	This program is a free software: you can redistribute it and/or 
-	modify it under the terms of the GNU General Public License. 
-	This program is distributed in the hope that it will be useful, 
+	This program is a free software: you can redistribute it and/or
+	modify it under the terms of the GNU General Public License.
+	This program is distributed in the hope that it will be useful,
 	but WITHOUT ANY WARRANTY; without even the implied warranty of
-	MERCHANT ABILITY or FITNESS FOR A PARTICULAR PURPOSE. 
+	MERCHANT ABILITY or FITNESS FOR A PARTICULAR PURPOSE.
 	See the General Public License v3 for more details.
 	You should have received a copy of the GNU General Public License
 	along with this program. If not, see <http://www.gnu.org/licenses/>.
 DISCLAIMER
-	The authors of PYGAMD do not guarantee that this program and its 
-	derivatives are free from error. In no event shall the copyright 
-	holder or contributors be liable for any indirect, incidental, 
-	special, exemplary, or consequential loss or damage that results 
-	from its use. We also have no responsibility for providing the 
+	The authors of PYGAMD do not guarantee that this program and its
+	derivatives are free from error. In no event shall the copyright
+	holder or contributors be liable for any indirect, incidental,
+	special, exemplary, or consequential loss or damage that results
+	from its use. We also have no responsibility for providing the
 	service of functional extension of this program to general users.
-USER OBLIGATION 
-	If any results obtained with PYGAMD are published in the scientific 
-	literature, the users have an obligation to distribute this program 
-	and acknowledge our efforts by citing the paper "Y.-L. Zhu, H. Liu, 
-	Z.-W. Li, H.-J. Qian, G. Milano, and Z.-Y. Lu, J. Comput. Chem. 2013,
-	34, 2197-2211" in their article.
+USER OBLIGATION
+	If any results obtained with PyGAMD are published in the scientific
+	literature, the users have an obligation to distribute this program
+	and acknowledge our efforts by citing the paper "J. Xu, S. Guo, M. Zhen,
+	Z. Yu, Y. Zhu, G. Milano, and Z. Lu, PyGAMD: Python graphics processing
+	unit accelerated molecular dynamics software, MGE Adv. 2025, 3, e70019"
+	in their article.
 CORRESPONDENCE
 	Dr. You-Liang Zhu
 	Email: ylzhu@pygamd.com
@@ -103,7 +104,7 @@ class mst:
 		self.dump = {'position':True, 'type':True, 'mass':True, 'image':True, 'box':True,
 					'velocity':False, 'force':False, 'potential':False, 'virial':False,
 					'charge':False, 'body':False, 'diameter':False, 'init':False, 'cris':False,
-					'bond':True, 'angle':True, 'dihedral':True}
+					'pair':True, 'bond':True, 'angle':True, 'dihedral':True}
 		
 		if self.properties is not None:
 			for key in self.dump:
@@ -260,6 +261,12 @@ class mst:
 				idx = self.info.rtag[tag] 
 				f.write('\t\t%10d\n' % (self.info.cris[idx]))
 				
+		if self.info.pair is not None and self.info.variant["pair"]==variant_indicator and self.dump["pair"]:
+			f.write('\tpair\n')
+			for i in range(0, len(self.info.pair.pairs)):
+				bi = self.info.pair.pairs[i]
+				f.write('\t\t%s\t%10d\t%10d\n' % (bi[0], bi[1], bi[2]))
+				
 		if self.info.bond is not None and self.info.variant["bond"]==variant_indicator and self.dump["bond"]:
 			f.write('\tbond\n')
 			for i in range(0, len(self.info.bond.bonds)):
@@ -310,7 +317,7 @@ class xml:
 					'velocity':False, 'force':False, 'potential':False, 'virial':False,
 					'charge':False, 'body':False, 'diameter':False, 'init':False, 'cris':False,
 					'molecule':False, 'orientation':False, 'quaternion':False, 'inert':False,
-					'bond':True, 'angle':True, 'dihedral':True}
+					'pair':True, 'bond':True, 'angle':True, 'dihedral':True}
 
 		if self.properties is not None:
 			for key in self.dump:
@@ -512,6 +519,13 @@ class xml:
 				f.write('%10.6f\t%10.6f\t%10.6f\n' % (self.info.inert[idx][0], self.info.inert[idx][1], self.info.inert[idx][2]))
 			f.write('</inert>\n')
 
+		if self.info.pair is not None and self.dump["pair"]:
+			f.write('<pair num="%d">\n' % (len(self.info.pair.pairs)))
+			for i in range(0, len(self.info.pair.pairs)):
+				bi = self.info.pair.pairs[i]
+				f.write('%s\t%10d\t%10d\n' % (bi[0], bi[1], bi[2]))
+			f.write('</pair>\n')
+			
 		if self.info.bond is not None and self.dump["bond"]:
 			f.write('<bond num="%d">\n' % (len(self.info.bond.bonds)))
 			for i in range(0, len(self.info.bond.bonds)):

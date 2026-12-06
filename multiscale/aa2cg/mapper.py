@@ -1,7 +1,7 @@
 """Native AA-to-CG single-frame structure mapper.
 
-The mapper consumes an AA ``.gro`` frame, topology metadata read from either a
-GROMACS text dump or a binary TPR, and an in-memory bead mapping/topology
+The mapper consumes an AA ``.gro`` frame, AA topology metadata from a text
+topology, and an in-memory bead mapping/topology
 definition loaded from the formal JSON configuration. It produces a
 CGSystem with mass-weighted bead coordinates, mapping diagnostics, optional
 visual-validation artifacts (``cg.xmol`` and ``view_mapping.vmd``), and the
@@ -17,9 +17,9 @@ from pathlib import Path
 from typing import Any
 
 from multiscale.aa2cg.model import MappingSpec, TopologySpec
+from .coordinates import center_groups
 from multiscale.core.cg_system import CGAngle, CGBead, CGBond, CGSystem
-from multiscale.aa2cg.gromacs import parse_gro
-from multiscale.aa2cg.tpr_dump import TprDumpAtom, TprDumpTopology, TprTopologyInput, load_tpr_topology
+from multiscale.aa2cg.gromacs import AATopology, parse_gro
 
 
 @dataclass(frozen=True)
@@ -53,16 +53,6 @@ class StructureMapReport:
 
 def _invert_cgtypes(groups: dict[str, list[str]]) -> dict[str, str]:
     return {name: group for group, names in groups.items() for name in names}
-
-
-def _template_by_index(atoms: list[TprDumpAtom]) -> dict[int, TprDumpAtom]:
-    return {atom.index: atom for atom in atoms}
-
-
-def _topology_input_path(source: TprTopologyInput) -> str:
-    if isinstance(source, TprDumpTopology):
-        return source.path
-    return str(source)
 
 
 def _cg_name(mapping_name: str | None, topology_name: str | None) -> str:
@@ -240,13 +230,14 @@ def render_vmd_script(
 
 def map_structure_to_cgsystem(
     *,
-    topology_dump: TprTopologyInput,
+    aa_topology: AATopology,
     coordinates: str | Path,
     mapping: MappingSpec,
     cg_topology: TopologySpec | None = None,
 ) -> tuple[CGSystem, StructureMapReport]:
-    tpr = load_tpr_topology(topology_dump)
     gro = parse_gro(coordinates)
+    aa_topology.validate_gro(gro)
+    aa_topology.validate_mapping(mapping)
     cfg = mapping
     topology = cg_topology
     mapping_source = cfg.source
@@ -255,31 +246,9 @@ def map_structure_to_cgsystem(
     cgtype_by_name = _invert_cgtypes(cgtypes)
 
     warnings: list[str] = []
-    if not cfg.beads:
-        raise ValueError(f"No bead mappings found in {mapping_source or 'AA-to-CG configuration'}")
-    max_mapped_atom = max(max(bead.atom_indices_1based or [0]) for bead in cfg.beads)
-    atoms_per_molecule = tpr.atoms_per_molecule or max_mapped_atom
-    if atoms_per_molecule < max_mapped_atom:
-        raise ValueError(
-            f"Mapping refers to atom index {max_mapped_atom}, but TPR topology has only {atoms_per_molecule} atoms per molecule"
-        )
-    if gro.natoms % atoms_per_molecule != 0:
-        raise ValueError(
-            f"GRO atom count {gro.natoms} is not divisible by atoms_per_molecule={atoms_per_molecule}"
-        )
-    nmol = gro.natoms // atoms_per_molecule
-    if tpr.molecules is not None and tpr.molecules != nmol:
-        warnings.append(f"TPR topology molecule count {tpr.molecules} differs from GRO-derived molecule count {nmol}; using GRO-derived count.")
-    if tpr.total_atoms is not None and tpr.total_atoms != gro.natoms:
-        warnings.append(f"TPR topology total atom count {tpr.total_atoms} differs from GRO atom count {gro.natoms}; using GRO coordinates.")
-
-    atom_template = _template_by_index(tpr.atoms)
-    if len(atom_template) < max_mapped_atom:
-        raise ValueError(
-            f"TPR topology atom template has {len(atom_template)} parsed atoms, but mapping needs atom index {max_mapped_atom}"
-        )
-
-    name = _cg_name(cfg.name, tpr.name)
+    atoms_per_molecule = aa_topology.atoms_per_molecule
+    nmol = aa_topology.molecules
+    name = _cg_name(cfg.name, aa_topology.name)
     beads_per_molecule = len(cfg.beads)
     beads: list[CGBead] = []
     mapping_debug: list[dict[str, Any]] = []
@@ -288,25 +257,24 @@ def map_structure_to_cgsystem(
         for mol_bead_index, bead_map in enumerate(cfg.beads, start=1):
             total_mass = 0.0
             total_charge = 0.0
-            weighted = [0.0, 0.0, 0.0]
-            mapped_names: list[str | None] = []
+            selected_xyz, selected_mass = [], []
+            mapped_names: list[str] = []
             global_atom_indices: list[int] = []
             for local_atom_index in bead_map.atom_indices_1based:
-                atom_meta = atom_template[local_atom_index]
+                atom_meta = aa_topology.atoms[local_atom_index - 1]
                 global_atom_index = atom_offset + local_atom_index
                 gro_atom = gro.atoms[global_atom_index - 1]
                 mass = float(atom_meta.mass)
                 total_mass += mass
                 total_charge += float(atom_meta.charge)
-                weighted[0] += mass * gro_atom.x
-                weighted[1] += mass * gro_atom.y
-                weighted[2] += mass * gro_atom.z
+                selected_xyz.append([gro_atom.x, gro_atom.y, gro_atom.z])
+                selected_mass.append(mass)
                 mapped_names.append(atom_meta.name)
                 global_atom_indices.append(global_atom_index)
             if total_mass <= 0:
                 raise ValueError(f"Mapped bead {bead_map.name} in molecule {mol_index} has non-positive total mass")
             index = (mol_index - 1) * beads_per_molecule + mol_bead_index
-            position = (weighted[0] / total_mass, weighted[1] / total_mass, weighted[2] / total_mass)
+            position = tuple(center_groups(selected_xyz, [list(range(len(selected_xyz)))], weights=selected_mass)[0])
             bead = CGBead(
                 index=index,
                 name=bead_map.name,
@@ -360,8 +328,8 @@ def map_structure_to_cgsystem(
 
     system = CGSystem(
         name=name,
-        box=gro.box or tpr.box,
-        box_unit="nm" if gro.box else ("nm" if tpr.box else None),
+        box=gro.box,
+        box_unit="nm" if gro.box else None,
         coordinate_unit="nm",
         index_base=1,
         nmol=nmol,
@@ -371,7 +339,7 @@ def map_structure_to_cgsystem(
         angles=angles,
         metadata={
             "source_files": {
-                "topology_dump": _topology_input_path(topology_dump),
+                "aa_topology": [str(path) for path in aa_topology.sources],
                 "coordinates": str(coordinates),
                 "mapping": mapping_source,
                 "cg_topology": topology_input_source,
@@ -383,12 +351,12 @@ def map_structure_to_cgsystem(
             "cg_topology_source": topology_source,
             "cg_topology_counts": topology_counts,
             "aa_topology": {
-                "name": tpr.name,
-                "total_atoms": tpr.total_atoms,
-                "molecules": tpr.molecules,
+                "name": aa_topology.name,
+                "total_atoms": aa_topology.total_atoms,
+                "molecules": nmol,
                 "atoms_per_molecule": atoms_per_molecule,
-                "parsed_atom_template_atoms": len(tpr.atoms),
-                "reader": tpr.reader,
+                "parsed_atom_template_atoms": atoms_per_molecule,
+                **aa_topology.source_report(),
             },
             "aa_coordinates": {
                 "title": gro.title,
@@ -401,11 +369,10 @@ def map_structure_to_cgsystem(
             },
             "notes": [
                 "Coordinates are mass-weighted centers of mapped AA atoms from a single GRO frame.",
-                "Masses and charges are summed from the TPR atom template.",
+                "Masses and charges are summed from the AA topology atom template.",
                 "CG bonds and angles are built from the topology declared in the AA-to-CG configuration.",
                 "Generated XMOL is intended for VMD visual overlay validation before selecting GALAMOST/GROMACS/LAMMPS export.",
                 "The mapping step writes CGSystem JSON; target-specific files are produced by the selected exporters.",
-                "No trajectory is read during single-frame mapping. A trajectory is required only when RDF analysis is enabled.",
                 "The supplied coordinate file is used as-is. Multiscale does not unwrap, recenter, or otherwise modify periodic coordinates; the user is responsible for coordinate suitability.",
             ],
         },
@@ -413,10 +380,10 @@ def map_structure_to_cgsystem(
 
     checks = {
         "has_beads": len(beads) > 0,
-        "gro_atoms_divisible_by_atoms_per_molecule": gro.natoms % atoms_per_molecule == 0,
+        "gro_matches_aa_topology": True,
         "nmol_times_beads_per_molecule_matches_cg_atoms": nmol * beads_per_molecule == len(beads),
         "mapping_counts_consistent": all(bead.is_count_consistent for bead in cfg.beads),
-        "tpr_template_covers_mapping": len(atom_template) >= max_mapped_atom,
+        "aa_template_covers_mapping": True,
         "has_box": system.box is not None,
         "has_cg_bonds_angles": bool(bonds or angles) if topology else None,
         "has_configured_bonds_angles": bool(topology and topology.has_bond_angle_topology) if topology else None,
@@ -441,6 +408,7 @@ def map_structure_to_cgsystem(
         },
         checks=checks,
         warnings=warnings,
+        topology_source=aa_topology.source_report(),
     )
     return system, report
 
@@ -479,16 +447,15 @@ def write_mapping_debug_csv(system: CGSystem, out: str | Path) -> None:
 
 def write_mapped_structure(
     *,
-    topology_dump: TprTopologyInput,
+    aa_topology: AATopology,
     coordinates: str | Path,
     mapping: MappingSpec,
     outdir: str | Path,
     cg_topology: TopologySpec | None = None,
-    topology_source: dict[str, Any] | None = None,
     entrypoint: str = "run",
 ) -> StructureMapReport:
     system, report = map_structure_to_cgsystem(
-        topology_dump=topology_dump,
+        aa_topology=aa_topology,
         coordinates=coordinates,
         mapping=mapping,
         cg_topology=cg_topology,
@@ -527,14 +494,7 @@ def write_mapped_structure(
         counts=report.counts,
         checks=report.checks,
         warnings=report.warnings,
-        topology_source=topology_source
-        or {
-            "mode": "dump" if not isinstance(topology_dump, TprDumpTopology) else "tpr",
-            "dump_path": None if isinstance(topology_dump, TprDumpTopology) else str(topology_dump),
-            "tpr_path": topology_dump.path if isinstance(topology_dump, TprDumpTopology) else None,
-            "reader": topology_dump.reader if isinstance(topology_dump, TprDumpTopology) else "gmx_dump",
-            "dump_generated": False,
-        },
+        topology_source=report.topology_source,
         entrypoint=entrypoint,
         backend="internal",
     )

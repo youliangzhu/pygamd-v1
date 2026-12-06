@@ -159,3 +159,13 @@ def write_pdb(
             handle.write(f"CONECT{atom_id:5d}{neighbors}\n")
         handle.write("END\n")
     return str(path)
+
+
+def write_template_graph(graph, output):
+    from multiscale.core.records import write_json
+    from multiscale.aa2cg.coordinates import mapping_from_graph
+    output=Path(output); output.mkdir(parents=True,exist_ok=True)
+    write_json(output/'graph.json',graph)
+    write_json(output/'mapping.json',mapping_from_graph(graph))
+    write_json(output/'status.json',graph['status'])
+    return {'graph':str(output/'graph.json'),'mapping':str(output/'mapping.json')}

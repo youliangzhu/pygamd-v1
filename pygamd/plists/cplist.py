@@ -1,4 +1,36 @@
 '''
+PYGAMD - Python GPU-Accelerated Molecular Dynamics Software
+VERSION 1
+COPYRIGHT
+	PYGAMD Copyright (c) (2025) You-Liang Zhu
+LICENSE
+	This program is a free software: you can redistribute it and/or
+	modify it under the terms of the GNU General Public License.
+	This program is distributed in the hope that it will be useful,
+	but WITHOUT ANY WARRANTY; without even the implied warranty of
+	MERCHANT ABILITY or FITNESS FOR A PARTICULAR PURPOSE.
+	See the General Public License v3 for more details.
+	You should have received a copy of the GNU General Public License
+	along with this program. If not, see <http://www.gnu.org/licenses/>.
+DISCLAIMER
+	The authors of PYGAMD do not guarantee that this program and its
+	derivatives are free from error. In no event shall the copyright
+	holder or contributors be liable for any indirect, incidental,
+	special, exemplary, or consequential loss or damage that results
+	from its use. We also have no responsibility for providing the
+	service of functional extension of this program to general users.
+USER OBLIGATION
+	If any results obtained with PyGAMD are published in the scientific
+	literature, the users have an obligation to distribute this program
+	and acknowledge our efforts by citing the paper "J. Xu, S. Guo, M. Zhen,
+	Z. Yu, Y. Zhu, G. Milano, and Z. Lu, PyGAMD: Python graphics processing
+	unit accelerated molecular dynamics software, MGE Adv. 2025, 3, e70019"
+	in their article.
+CORRESPONDENCE
+	Dr. You-Liang Zhu
+	Email: ylzhu@pygamd.com
+
+
 CuPy-native cluster pair list.
 
 For large systems this builds the same public neighbor-list interface as nlist
@@ -26,6 +58,7 @@ import math
 import os
 import numpy as np
 
+from pygamd.plists.device_rows import DeviceRows
 import pygamd.plists.clist as clist
 from pygamd.backend.cupy import import_cupy
 from pygamd.profiler import prof
@@ -33,6 +66,7 @@ from pygamd import engine_metrics as _sp
 from pygamd import engine_timing as _t
 from pygamd import launch_trace as _lt
 from pygamd.plists.nlist import _read_check_period, _read_rbuff_scale
+from pygamd.plists.skin import affine_parameters, AFFINE_CHECK_SOURCE
 
 
 _MAX_CLUSTER_SIZE = 16
@@ -239,6 +273,7 @@ class cplist:
 		self.d_excl_list = None
 		self.excl_width = 0
 		self.nmax = _read_initial_width()
+		self._adaptive_width = self.nmax
 		self.d_neighbor_list = None
 		self.d_neighbor_size = None
 		self.d_last_pos = None
@@ -264,12 +299,35 @@ class cplist:
 		self._built = False
 		self._last_check_call = -1
 		self._last_box = None
+		self._build_box = None
+		self._k_check_affine = None
 		self.call = 0
 		self.did_gpu_check_this_call = False
-		self.did_rebuild_this_call = False
-		self.rebuild_count = 0
+		self._did_rebuild = False
+		self._rebuild_count = 0
+		self._device_rows = None
+		self._try_device_rows = (type(self) is cplist and os.environ.get("PYGAMD_DEVICE_NEIGHBORS", "1") != "0"
+		                         and not (_sp.ENABLED or _t.ENABLED or _lt.LAUNCH or prof.enabled))
 		self.check_count = 0
-		self.last_build_timestep = -1
+		self._last_build_step = -1
+
+	@property
+	def rebuild_count(self):
+		return self._rebuild_count + (int(self._device_rows.status(self)[1]) if self._device_rows else 0)
+
+	@property
+	def last_build_timestep(self):
+		return int(self._device_rows.status(self)[2]) if self._device_rows else self._last_build_step
+
+	@property
+	def did_rebuild_this_call(self):
+		if self._device_rows:
+			return self.did_gpu_check_this_call and bool(self._device_rows.status(self)[0])
+		return self._did_rebuild
+
+	def finish_run(self):
+		if self._device_rows:
+			self._device_rows.status(self)
 
 	@staticmethod
 	def _add_excl_pair(excl_sets, a, b):
@@ -285,6 +343,9 @@ class cplist:
 		cu = getattr(self.info, "cu", None)
 		topology = getattr(cu, "topology", {}) if cu is not None else {}
 
+		if "pair" in kinds and "pair" in topology:
+			for a, b in topology["pair"].host_tags[:, :2]:
+				self._add_excl_pair(excl_sets, a, b)
 		if "bond" in kinds and "bond" in topology:
 			for a, b in topology["bond"].host_tags[:, :2]:
 				self._add_excl_pair(excl_sets, a, b)
@@ -316,8 +377,7 @@ class cplist:
 		self._k_build = mod.get_function("cplist_build")
 		self._k_copy_last_pos = mod.get_function("cplist_copy_last_pos")
 		npa = int(self.info.npa)
-		self.d_neighbor_list = cp.zeros((npa, self.nmax), dtype=cp.int32)
-		self.d_neighbor_size = cp.zeros(npa, dtype=cp.int32)
+		self._allocate_neighbors(cp, npa)
 		self.d_last_pos = cp.zeros((npa, 3), dtype=cp.float32)
 		self.d_situation = cp.zeros(3, dtype=cp.int32)
 		excl_size, excl_list, excl_width = self._collect_exclusion_pairs_host()
@@ -328,6 +388,10 @@ class cplist:
 			_sp.set_meta("nlist_exclusion_kinds", ",".join(self.exclusion or ()))
 			_sp.set_meta("nlist_exclusion_max_per_tag", int(self.excl_width))
 			_sp.set_meta("nlist_exclusion_total_directed", int(excl_size.sum()))
+
+	def _allocate_neighbors(self, cp, npa):
+		self.d_neighbor_list = cp.zeros((npa, self.nmax), dtype=cp.int32)
+		self.d_neighbor_size = cp.zeros(npa, dtype=cp.int32)
 
 	def _dev(self, name, fallback_attr):
 		if self.cu is not None:
@@ -371,7 +435,7 @@ class cplist:
 		self._ensure_init()
 		self.call += 1
 		self.did_gpu_check_this_call = False
-		self.did_rebuild_this_call = False
+		self._did_rebuild = False
 
 		if not (build_list or self._decide_check()):
 			prof.count("cplist_periodic_skip")
@@ -388,21 +452,66 @@ class cplist:
 		prof.count("cplist_periodic_check")
 		self._last_check_call = self.call
 		b = self.info.box
+		box_changed = self._last_box != (b[0], b[1], b[2])
 		self._last_box = (b[0], b[1], b[2])
 
+		step = timestep if timestep is not None else self.call
+		if self._try_device_rows and ((self._build_box is not None and box_changed)
+		                              or not 0 <= step <= 0x7fffffff or self.call >= 0x7fffffff):
+			# The adaptive path also supports deforming boxes and arbitrary step IDs.
+			self._try_device_rows = False
+			if self._device_rows:
+				state = self._device_rows.status(self)
+				self._rebuild_count += int(state[1])
+				self._last_build_step = int(state[2])
+				self._device_rows = None
+				self.nmax = self._adaptive_width
+				self._allocate_neighbors(self.cp, int(self.info.npa))
+				self._built = False
+		if self._try_device_rows and self._device_rows is None:
+			self.clist._update_geometry_if_box_changed()
+			self._try_device_rows = DeviceRows.fits(self)
+			if self._try_device_rows:
+				try:
+					self._device_rows = DeviceRows(self)
+				except self.cp.cuda.memory.OutOfMemoryError:
+					self._try_device_rows = False
+				else:
+					self.d_neighbor_list = self._device_rows.rows
+					self.nmax = self.d_neighbor_list.shape[1]
+		if self._device_rows is not None:
+			self._device_rows.calculate(self, build_list or not self._built, step)
+			self._built = True
+			self._build_box = tuple(b)
+			prof.end("cplist_calculate_total")
+			return
+
+		# Bound accumulated deformation and nonaffine drift since the last build.
 		need_rebuild = bool(build_list) or (not self._built)
+		affine = self._built and self._build_box != tuple(b)
+		if affine:
+			affine_args, safe_budget = affine_parameters(b, self._build_box, self.rcut, self.rbuff)
+			need_rebuild = need_rebuild or not safe_budget
 		rebuild_reason = ("forced" if build_list else
-		                  ("periodic_check" if not self._built else None))
+		                  ("periodic_check" if not self._built else
+		                   ("box_changed" if box_changed else None)))
 		if not need_rebuild:
 			cp = self.cp
 			self.d_situation.fill(0)
 			prof.begin("cplist_check_kernel")
 			if _lt.LAUNCH: _lt.launch("cplist_check_kernel")
 			if _t.ENABLED: _t.gpu_begin("cplist_check_kernel")
-			self._k_check((self.particle_nblocks,), (self.particle_block_size,),
+			kern = self._k_check
+			check_args = (np.float32(self.rbuff_half_rsq), self.d_situation)
+			if affine:
+				if self._k_check_affine is None:
+					self._k_check_affine = cp.RawKernel(AFFINE_CHECK_SOURCE, 'affine_skin_check')
+				kern = self._k_check_affine
+				check_args = (*affine_args, self.d_situation)
+			kern((self.particle_nblocks,), (self.particle_block_size,),
 			              (np.int32(self.info.npa), self._dev("pos", "d_pos"),
 			               self._dev("box", "d_box"), self.d_last_pos.ravel(),
-			               np.float32(self.rbuff_half_rsq), self.d_situation))
+			               *check_args))
 			if _t.ENABLED: _t.gpu_end("cplist_check_kernel")
 			prof.end("cplist_check_kernel")
 			prof.begin("cplist_check_sync")
@@ -425,20 +534,33 @@ class cplist:
 
 	def _rebuild(self, timestep, reason="forced"):
 		cp = self.cp
-		self.did_rebuild_this_call = True
-		self.rebuild_count += 1
+		self._build_box = tuple(float(x) for x in self.info.box)
+		self._did_rebuild = True
+		self._rebuild_count += 1
 		if _sp.ENABLED:
 			_sp.inc("nlist_rebuild_count")
 			_sp.inc("cluster_pair_rebuild_count")
 			_sp.inc("nlist_rebuild_due_to_%s" % (reason or "periodic_check"))
 			_sp.set_meta("nlist_last_rebuild_step",
 			             int(timestep) if timestep is not None else int(self.call))
-		self.last_build_timestep = int(timestep) if timestep is not None else int(self.call)
+		self._last_build_step = int(timestep) if timestep is not None else int(self.call)
 		prof.count("cplist_rebuild_count")
 
 		self.clist.calculate()
 		self._update_cluster_geometry()
 
+		self._build_neighbors()
+		prof.begin("cplist_copy_last_pos_kernel")
+		if _lt.LAUNCH: _lt.launch("cplist_copy_last_pos_kernel")
+		if _t.ENABLED: _t.gpu_begin("cplist_copy_last_pos_kernel")
+		self._k_copy_last_pos((self.particle_nblocks,), (self.particle_block_size,),
+		                      (np.int32(self.info.npa), self._dev("pos", "d_pos"),
+		                       self.d_last_pos.ravel()))
+		if _t.ENABLED: _t.gpu_end("cplist_copy_last_pos_kernel")
+		prof.end("cplist_copy_last_pos_kernel")
+
+	def _build_neighbors(self):
+		cp = self.cp
 		building = True
 		while building:
 			self.d_neighbor_size.fill(0)
@@ -479,15 +601,6 @@ class cplist:
 				if _t.ENABLED: _t.host_end("cplist_realloc")
 			else:
 				building = False
-
-		prof.begin("cplist_copy_last_pos_kernel")
-		if _lt.LAUNCH: _lt.launch("cplist_copy_last_pos_kernel")
-		if _t.ENABLED: _t.gpu_begin("cplist_copy_last_pos_kernel")
-		self._k_copy_last_pos((self.particle_nblocks,), (self.particle_block_size,),
-		                      (np.int32(self.info.npa), self._dev("pos", "d_pos"),
-		                       self.d_last_pos.ravel()))
-		if _t.ENABLED: _t.gpu_end("cplist_copy_last_pos_kernel")
-		prof.end("cplist_copy_last_pos_kernel")
 
 	def speak(self):
 		print("CuPy cluster pair list: npa=%d cluster=%d width=%d rebuilds=%d checks=%d "

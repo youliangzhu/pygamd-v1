@@ -79,3 +79,57 @@ def read_cg_xml(path: str | Path) -> CgXml:
         bonds=bonds,
         sections=sections,
     )
+
+
+def read_native_graph(path):
+    import numpy as np
+    import xml.etree.ElementTree as ET
+    from multiscale.core.records import file_hash
+    raw = Path(path).read_bytes()
+    if b'<!DOCTYPE' in raw.upper() or b'<!ENTITY' in raw.upper():
+        raise ValueError('XML entities/DTDs are unsupported')
+    root = ET.fromstring(raw)
+    configs = root.findall('configuration')
+    if len(configs) != 1:
+        raise ValueError('Expected one configuration')
+    c = configs[0]
+    tags = [n.tag for n in c]
+    if len(tags) != len(set(tags)):
+        raise ValueError('Duplicate configuration field')
+    b = c.find('box')
+    box = np.array([float(b.attrib[k]) for k in ('lx', 'ly', 'lz')])
+    if np.any(box <= 0) or not np.isfinite(box).all() or any(float(b.get(k, '0')) != 0 for k in ('xy', 'xz', 'yz')):
+        raise ValueError('Expected positive orthorhombic box')
+    n = int(c.attrib['natoms'])
+    def rows(tag, width, optional=False):
+        node = c.find(tag)
+        if node is None:
+            if optional:
+                return []
+            raise ValueError('Missing CG field: ' + tag)
+        values = [v.split() for v in (node.text or '').splitlines() if v.strip()]
+        if any(len(v) != width for v in values) or int(node.get('num', len(values))) != len(values):
+            raise ValueError('Invalid CG field: ' + tag)
+        return values
+    types = [r[0] for r in rows('type', 1)]
+    xyz = np.asarray(rows('position', 3), dtype=float)
+    images = np.asarray(rows('image', 3, True) or [[0, 0, 0]] * n, dtype=np.int64)
+    bonds = [(label, int(i), int(j)) for label, i, j in rows('bond', 3, optional=n == 1)]
+    if len(types) != n or xyz.shape != (n, 3) or images.shape != (n, 3) or not np.isfinite(xyz).all():
+        raise ValueError('CG particle fields differ')
+    if len({tuple(sorted((i,j))) for _,i,j in bonds}) != len(bonds) or any(not 0 <= i < n or not 0 <= j < n or i == j for _,i,j in bonds):
+        raise ValueError('Invalid or duplicate CG bonds')
+    flags = {}
+    for name in ('init', 'cris'):
+        present = [tag for tag in (name, 'h_' + name) if c.find(tag) is not None]
+        if len(present) > 1:
+            raise ValueError('Duplicate CG flag aliases')
+        if present:
+            flags[name] = [int(v[0]) for v in rows(present[0], 1)]
+            if len(flags[name]) != n:
+                raise ValueError('CG flag count differs')
+    return {'types': types, 'xyz': xyz, 'images': images, 'box': box, 'bonds': bonds,
+            'angles': [(r[0], *map(int, r[1:])) for r in rows('angle', 4, True)],
+            'flags': flags, 'sha256': file_hash(path), 'path': str(Path(path).resolve())}
+
+

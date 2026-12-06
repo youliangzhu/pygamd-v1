@@ -49,6 +49,14 @@ def summarize_config(path: str | Path) -> CG2AAConfigSummary:
     config_path = Path(path).expanduser().resolve()
     config = load_config(config_path)
     xml = resolve_path(config, config["xml"])
+    if "assembly" in config:
+        templates = config["assembly"]["templates"]
+        paths = [PathCheck(name + '.' + key, str(resolve_path(config, spec[key])), resolve_path(config, spec[key]).is_file())
+                 for name, spec in templates.items() for key in ("mol2", "cg", "mapping")]
+        return CG2AAConfigSummary(str(config_path), SCHEMA, str(xml), xml.is_file(), len(templates), paths,
+                                 len(config["assembly"].get("reactions", [])),
+                                 str(resolve_path(config, config["output"]["directory"])),
+                                 config.get("parameters", {}).get("method", "none"), False, False)
     templates = config["templates"]
     template_paths = [
         PathCheck(
@@ -79,6 +87,12 @@ def validate_config(path: str | Path, *, check_forcefield: bool = True) -> dict[
     config_path = Path(path).expanduser().resolve()
     config = load_config(config_path)
     summary = summarize_config(config_path)
+    if "assembly" in config:
+        checks = {"schema": True, "xml_exists": summary.xml_exists,
+                  "templates_exist": all(p.exists for p in summary.template_paths),
+                  "explicit_parameters_exist": (not check_forcefield or
+                      resolve_path(config, config["parameters"]["path"]).is_file())}
+        return {"ok": all(checks.values()), "config": str(config_path), "summary": summary.to_dict(), "checks": checks}
     checks: dict[str, bool] = {
         "config_exists": config_path.is_file(),
         "schema": summary.schema == SCHEMA,

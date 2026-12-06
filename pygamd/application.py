@@ -2,29 +2,30 @@
 PYGAMD - Python GPU-Accelerated Molecular Dynamics Software
 VERSION 1
 COPYRIGHT
-	PYGAMD Copyright (c) (2021) You-Liang Zhu, Zhong-Yuan Lu
+	PYGAMD Copyright (c) (2025) You-Liang Zhu
 LICENSE
-	This program is a free software: you can redistribute it and/or 
-	modify it under the terms of the GNU General Public License. 
-	This program is distributed in the hope that it will be useful, 
+	This program is a free software: you can redistribute it and/or
+	modify it under the terms of the GNU General Public License.
+	This program is distributed in the hope that it will be useful,
 	but WITHOUT ANY WARRANTY; without even the implied warranty of
-	MERCHANT ABILITY or FITNESS FOR A PARTICULAR PURPOSE. 
+	MERCHANT ABILITY or FITNESS FOR A PARTICULAR PURPOSE.
 	See the General Public License v3 for more details.
 	You should have received a copy of the GNU General Public License
 	along with this program. If not, see <http://www.gnu.org/licenses/>.
 DISCLAIMER
-	The authors of PYGAMD do not guarantee that this program and its 
-	derivatives are free from error. In no event shall the copyright 
-	holder or contributors be liable for any indirect, incidental, 
-	special, exemplary, or consequential loss or damage that results 
-	from its use. We also have no responsibility for providing the 
+	The authors of PYGAMD do not guarantee that this program and its
+	derivatives are free from error. In no event shall the copyright
+	holder or contributors be liable for any indirect, incidental,
+	special, exemplary, or consequential loss or damage that results
+	from its use. We also have no responsibility for providing the
 	service of functional extension of this program to general users.
-USER OBLIGATION 
-	If any results obtained with PYGAMD are published in the scientific 
-	literature, the users have an obligation to distribute this program 
-	and acknowledge our efforts by citing the paper "Y.-L. Zhu, H. Liu, 
-	Z.-W. Li, H.-J. Qian, G. Milano, and Z.-Y. Lu, J. Comput. Chem. 2013,
-	34, 2197-2211" in their article.
+USER OBLIGATION
+	If any results obtained with PyGAMD are published in the scientific
+	literature, the users have an obligation to distribute this program
+	and acknowledge our efforts by citing the paper "J. Xu, S. Guo, M. Zhen,
+	Z. Yu, Y. Zhu, G. Milano, and Z. Lu, PyGAMD: Python graphics processing
+	unit accelerated molecular dynamics software, MGE Adv. 2025, 3, e70019"
+	in their article.
 CORRESPONDENCE
 	Dr. You-Liang Zhu
 	Email: ylzhu@pygamd.com
@@ -155,6 +156,13 @@ class dynamics:
 			_sp.set_meta("pygamd_application_loop_eager_debug_count", int(self._application_loop_eager_debug_count))
 
 	def _run_begin_state(self, ntimesteps, loop_kind, loop_label):
+		for integrator in self.integrations:
+			validate = getattr(integrator.data, "validate_application", None)
+			if validate is not None:
+				validate(self.integrations)
+			prepare_run = getattr(integrator.data, "prepare_run", None)
+			if prepare_run is not None:
+				prepare_run(self.end + ntimesteps)
 		self._select_application_loop(loop_kind, loop_label)
 		self.end += ntimesteps
 		print("info : --- start to run")
@@ -192,6 +200,10 @@ class dynamics:
 		return _metrics_loop_t0
 
 	def _run_finish_state(self, _metrics_loop_t0):
+		for nb in self.info.plist:
+			finish = getattr(nb.data, "finish_run", None)
+			if finish is not None:
+				finish()
 		if _sp.ENABLED and _metrics_loop_t0 is not None:
 			_sp.add_time("python_step_loop_wall_s", time.perf_counter() - _metrics_loop_t0)
 		self.begin = self.end

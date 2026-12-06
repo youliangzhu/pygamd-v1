@@ -45,12 +45,13 @@ def _help() -> None:
     print(
         """usage: multiscale aa2cg [-h] {run,validate-config,export-pygamd,export-gromacs,export-lammps,internal-status} ...
 
-AA-to-CG mapping, selected format export, and optional RDF analysis from one
-formal multiscale.aa2cg.v1 JSON configuration.
+AA-to-CG mapping and selected format export from one
+multiscale.aa2cg.v1 JSON configuration, or atomic template mapping with
+multiscale.aa2cg.template.v1 (MOL2 + mapping + declared CG top/itp).
 
 commands:
-  run              execute mapping, selected exporters, and optional RDF
-  validate-config  validate a formal multiscale.aa2cg.v1 JSON configuration
+  run              execute mapping and selected exporters
+  validate-config  validate an AA-to-CG JSON configuration and its inputs
   export-pygamd    export PyGAMD topology and support files from a retained CGSystem JSON file
   export-gromacs   export GROMACS files from a retained CGSystem JSON file
   export-lammps    export a LAMMPS topology scaffold from a retained CGSystem JSON file
@@ -126,14 +127,13 @@ def main(argv: list[str] | None = None) -> int:
     if command == "run":
         parser = argparse.ArgumentParser(prog="multiscale aa2cg run")
         parser.add_argument("config")
-        parser.add_argument("--gmx-bin", default=None, help="override the configured GROMACS executable")
         parser.add_argument("--json", action="store_true")
         parser.add_argument("--multiscale-report", action="store_true")
         args = parser.parse_args(rest)
         log = None if args.json or args.multiscale_report else lambda message: print(message, file=sys.stderr, flush=True)
         try:
-            data = run_aa2cg_config(args.config, gmx_bin=args.gmx_bin, log=log)
-        except (RuntimeError, ValueError) as exc:
+            data = run_aa2cg_config(args.config, log=log)
+        except (OSError, RuntimeError, ValueError) as exc:
             print(f"aa2cg run failed: {exc}", file=sys.stderr)
             return 2
         except Exception as exc:  # pragma: no cover - defensive CLI boundary

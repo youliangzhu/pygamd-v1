@@ -15,7 +15,6 @@ from .core.runtime import discover_runtime_layout
 
 REQUIRES_PYTHON = ">=3.12,<3.13"
 _REQUIRED_PACKAGES = ("numpy", "networkx")
-_OPTIONAL_PACKAGES = ("MDAnalysis",)
 
 
 def _package_info(name: str) -> dict[str, Any]:
@@ -55,7 +54,6 @@ def collect_doctor() -> dict[str, Any]:
     layout = discover_runtime_layout()
     python_supported = sys.version_info[:2] == (3, 12)
     required_packages = {name: _package_info(name) for name in _REQUIRED_PACKAGES}
-    optional_packages = {name: _package_info(name) for name in _OPTIONAL_PACKAGES}
     gromacs = _gmx_info(layout.gmx_bin)
     required_runtime = {
         "multiscale_importable": _package_info("multiscale").get("ok", False),
@@ -85,14 +83,13 @@ def collect_doctor() -> dict[str, Any]:
             "default_backends": {
                 "aa2cg_map": "internal",
                 "aa2cg_exporters": "internal",
-                "aa2cg_rdf": "internal",
                 "cg2aa_run": "internal",
                 "forcefield": "internal-multiscale",
             },
         },
-        "packages": {**required_packages, **optional_packages},
+        "packages": required_packages,
         "required_packages": required_packages,
-        "optional_packages": optional_packages,
+        "optional_packages": {},
         "gromacs": gromacs,
         "optional_tools": optional_tools,
         "checks": required_runtime,
@@ -115,10 +112,6 @@ def print_doctor(json_output: bool = False) -> int:
             status = "OK" if info.get("ok") else "MISSING/ERROR"
             version = info.get("version") or info.get("error", "")
             print(f"  {name}: {status} {version}")
-        print("optional packages/tools:")
-        for name, info in data["optional_packages"].items():
-            status = "OK" if info.get("ok") else "MISSING/ERROR"
-            version = info.get("version") or info.get("error", "")
-            print(f"  {name}: {status} {version}")
+        print("optional tools:")
         print(f"  gromacs: {'OK' if data['optional_tools']['gromacs_available'] else 'MISSING/ERROR'}")
     return 0 if data["ok"] else 1

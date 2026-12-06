@@ -1,4 +1,36 @@
-"""Built-in CuPy RawKernel non-bonded potential descriptors."""
+'''
+PYGAMD - Python GPU-Accelerated Molecular Dynamics Software
+VERSION 1
+COPYRIGHT
+	PYGAMD Copyright (c) (2025) You-Liang Zhu
+LICENSE
+	This program is a free software: you can redistribute it and/or
+	modify it under the terms of the GNU General Public License.
+	This program is distributed in the hope that it will be useful,
+	but WITHOUT ANY WARRANTY; without even the implied warranty of
+	MERCHANT ABILITY or FITNESS FOR A PARTICULAR PURPOSE.
+	See the General Public License v3 for more details.
+	You should have received a copy of the GNU General Public License
+	along with this program. If not, see <http://www.gnu.org/licenses/>.
+DISCLAIMER
+	The authors of PYGAMD do not guarantee that this program and its
+	derivatives are free from error. In no event shall the copyright
+	holder or contributors be liable for any indirect, incidental,
+	special, exemplary, or consequential loss or damage that results
+	from its use. We also have no responsibility for providing the
+	service of functional extension of this program to general users.
+USER OBLIGATION
+	If any results obtained with PyGAMD are published in the scientific
+	literature, the users have an obligation to distribute this program
+	and acknowledge our efforts by citing the paper "J. Xu, S. Guo, M. Zhen,
+	Z. Yu, Y. Zhu, G. Milano, and Z. Lu, PyGAMD: Python graphics processing
+	unit accelerated molecular dynamics software, MGE Adv. 2025, 3, e70019"
+	in their article.
+CORRESPONDENCE
+	Dr. You-Liang Zhu
+	Email: ylzhu@pygamd.com
+
+Built-in CuPy RawKernel non-bonded potential descriptors.'''
 
 from pygamd.forces.potentials.base import pair_raw, _device_potential
 
@@ -120,6 +152,51 @@ __device__ __forceinline__ void %(name)s(float rsq, float qi, float qj,
 '''
 
 
+_LJ_COULOMB_SHIFT_CHARGE_CODE = r'''
+__device__ __forceinline__ void %(name)s(float rsq, float qi, float qj,
+        const float* param, float* fp)
+{
+    // LJ: [lj1, lj2, rc^2, A, B, C, rs]; Coulomb: [ke/epsr, rc^2, A, B, C, rs].
+    if (rsq >= param[2] && rsq >= param[8]) return;
+    float r = sqrtf(rsq);
+    float rinv = 1.0f / r;
+    float r2inv = rinv * rinv;
+    if (rsq < param[2]) {
+        float r6inv = r2inv * r2inv * r2inv;
+        float dr = fmaxf(r - param[6], 0.0f);
+        float dr2 = dr * dr;
+        float radial = rinv * r6inv * (12.0f * param[0] * r6inv - 6.0f * param[1]);
+        radial += dr2 * (param[3] + param[4] * dr);
+        fp[0] += radial * rinv;
+        fp[1] += r6inv * (param[0] * r6inv - param[1]) - param[5]
+               - dr2 * dr * (param[3] / 3.0f + param[4] * dr / 4.0f);
+    }
+    if (rsq < param[8]) {
+        float q = param[7] * qi * qj;
+        float dr = fmaxf(r - param[12], 0.0f);
+        float dr2 = dr * dr;
+        // Scale the entire shifted Coulomb potential (including A, B, C) by q.
+        fp[0] += q * (r2inv + dr2 * (param[9] + param[10] * dr)) * rinv;
+        fp[1] += q * (rinv - param[11]
+               - dr2 * dr * (param[9] / 3.0f + param[10] * dr / 4.0f));
+    }
+}
+'''
+
+
+def lj_coulomb_shift(name="lj_coulomb_shift", fast_math=False):
+	"""GALAMOST polynomial force-shifted LJ + Coulomb (native charges in e).
+
+	setParams: [epsilon, sigma, alpha, rcut, rshift] for each type pair.
+	Also call force.setCoulomb(rcut, rshift, epsilonr) for global electrostatics.
+	The two terms have independent cutoffs and smoothing radii.
+	"""
+	return _device_potential("pair_charge", name,
+	                         _LJ_COULOMB_SHIFT_CHARGE_CODE % {"name": name},
+	                         nparams=5, fast_math=fast_math,
+	                         param_style="lj_coulomb_shift", device_nparams=13)
+
+
 def lj_raw(name="lj", fast_math=False):
 	"""Built-in Lennard-Jones pair potential.
 
@@ -183,6 +260,8 @@ def coulomb_erfc(name="coulomb_erfc", fast_math=False):
 
 
 def get_pair_charge_builtin(name):
+	if name == "lj_coulomb_shift":
+		return lj_coulomb_shift()
 	if name == "lj_coulomb":
 		return lj_coulomb()
 	if name == "lj_coulomb_erfc":

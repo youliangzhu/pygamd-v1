@@ -2,29 +2,30 @@
 PYGAMD - Python GPU-Accelerated Molecular Dynamics Software
 VERSION 1
 COPYRIGHT
-	PYGAMD Copyright (c) (2021) You-Liang Zhu, Zhong-Yuan Lu
+	PYGAMD Copyright (c) (2025) You-Liang Zhu
 LICENSE
-	This program is a free software: you can redistribute it and/or 
-	modify it under the terms of the GNU General Public License. 
-	This program is distributed in the hope that it will be useful, 
+	This program is a free software: you can redistribute it and/or
+	modify it under the terms of the GNU General Public License.
+	This program is distributed in the hope that it will be useful,
 	but WITHOUT ANY WARRANTY; without even the implied warranty of
-	MERCHANT ABILITY or FITNESS FOR A PARTICULAR PURPOSE. 
+	MERCHANT ABILITY or FITNESS FOR A PARTICULAR PURPOSE.
 	See the General Public License v3 for more details.
 	You should have received a copy of the GNU General Public License
 	along with this program. If not, see <http://www.gnu.org/licenses/>.
 DISCLAIMER
-	The authors of PYGAMD do not guarantee that this program and its 
-	derivatives are free from error. In no event shall the copyright 
-	holder or contributors be liable for any indirect, incidental, 
-	special, exemplary, or consequential loss or damage that results 
-	from its use. We also have no responsibility for providing the 
+	The authors of PYGAMD do not guarantee that this program and its
+	derivatives are free from error. In no event shall the copyright
+	holder or contributors be liable for any indirect, incidental,
+	special, exemplary, or consequential loss or damage that results
+	from its use. We also have no responsibility for providing the
 	service of functional extension of this program to general users.
-USER OBLIGATION 
-	If any results obtained with PYGAMD are published in the scientific 
-	literature, the users have an obligation to distribute this program 
-	and acknowledge our efforts by citing the paper "Y.-L. Zhu, H. Liu, 
-	Z.-W. Li, H.-J. Qian, G. Milano, and Z.-Y. Lu, J. Comput. Chem. 2013,
-	34, 2197-2211" in their article.
+USER OBLIGATION
+	If any results obtained with PyGAMD are published in the scientific
+	literature, the users have an obligation to distribute this program
+	and acknowledge our efforts by citing the paper "J. Xu, S. Guo, M. Zhen,
+	Z. Yu, Y. Zhu, G. Milano, and Z. Lu, PyGAMD: Python graphics processing
+	unit accelerated molecular dynamics software, MGE Adv. 2025, 3, e70019"
+	in their article.
 CORRESPONDENCE
 	Dr. You-Liang Zhu
 	Email: ylzhu@pygamd.com
@@ -42,7 +43,7 @@ class read_mst:
 		self.variant_data = False
 		self.read_indicator = {'box':False, 'position':False, 'type':False, 'image':False, 'mass':False, 'velocity':False, 'charge':False, 'body':False,    
 							   'diameter':False, 'rotangle':False, 'force':False, 'virial':False, 'molecule':False, 'init':False, 'cris':False, 
-							   'orientation':False, 'quaternion':False, 'rotation':False, 'inert':False, 'asphere':False, 'patch':False,'bond':False, 
+							   'orientation':False, 'quaternion':False, 'rotation':False, 'inert':False, 'asphere':False, 'patch':False,'pair':False, 'bond':False, 
 							   'angle':False, 'dihedral':False, 'vsite':False }		
 		self.init_data()
 		self.read_file(filename)
@@ -245,6 +246,13 @@ class read_mst:
 							self.read_indicator['patch'] = True
 						continue
 
+					if line_array[0]=="pair":
+						self.reset_params()
+						self.pair_read=True	
+						if self.invariant_data:
+							self.read_indicator['pair'] = True
+						continue
+						
 					if line_array[0]=="bond":
 						self.reset_params()
 						self.bond_read=True	
@@ -352,6 +360,8 @@ class read_mst:
 					if self.patch_read and len(line_array) == 5:
 						self.patch.append([line_array[0], float(line_array[1]), float(line_array[2]), float(line_array[3]), float(line_array[4])])
 
+					if self.pair_read and len(line_array) == 3:
+						self.pair.append([line_array[0], int(line_array[1]), int(line_array[2])])
 					if self.bond_read and len(line_array) == 3:
 						self.bond.append([line_array[0], int(line_array[1]), int(line_array[2])])
 
@@ -518,6 +528,8 @@ class read_mst:
 			self.asphere=[]
 		if not self.read_indicator['patch']:
 			self.patch=[]			
+		if not self.read_indicator['pair']:
+			self.pair=[]
 		if not self.read_indicator['bond']:
 			self.bond=[]			
 		if not self.read_indicator['angle']:
@@ -554,6 +566,7 @@ class read_mst:
 		self.inert_read=False
 		self.asphere_read=False
 		self.patch_read=False
+		self.pair_read=False
 		self.bond_read=False
 		self.angle_read=False
 		self.dihedral_read=False

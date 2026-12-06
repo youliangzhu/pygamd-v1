@@ -14,7 +14,7 @@ from multiscale import __version__
 COMPONENTS: tuple[dict[str, Any], ...] = (
     {
         "component": "aa2cg",
-        "title": "AA-to-CG mapping, exporters, and RDF",
+        "title": "AA-to-CG mapping and exporters",
         "packages": ["multiscale/aa2cg"],
         "commands": ["multiscale aa2cg run", "multiscale aa2cg validate-config", "multiscale aa2cg export-pygamd", "multiscale aa2cg export-gromacs", "multiscale aa2cg export-lammps"],
         "status": "implemented",

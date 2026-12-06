@@ -161,3 +161,35 @@ def cell_lengths_and_angles(box) -> tuple[float, float, float, float, float, flo
     beta = angle(a, c)
     gamma = angle(a, b)
     return lengths[0], lengths[1], lengths[2], alpha, beta, gamma
+
+
+def minimum_image_orthorhombic(value, box):
+    return value - box * np.rint(value / box)
+
+
+def place_mapped_template(template, cg, start):
+    cfg, source = template['config'], template['atoms']
+    groups, size = template['groups'], len(template['groups'])
+    centers = np.array([np.mean([source[a]['xyz'] for a in group], axis=0) for group in groups])
+    target = cg['xyz'][start:start+size]
+    pieces = cfg.get('fit', {}).get('pieces')
+    if not pieces:
+        # Whole-template fit is a seed; optional network refinement below uses
+        # local bead frames and rigid aromatic fragments.
+        pieces = [{'sites': list(range(size)), 'atoms': list(source)}]
+    placed = {}
+    for piece in pieces:
+        sites = piece['sites']; anchor = target[sites]
+        delta = minimum_image_orthorhombic(anchor - anchor[0], cg['box'])
+        if np.any(np.isclose(np.abs(delta), cg['box']/2, atol=1e-10, rtol=0)):
+            raise ValueError('Ambiguous fragment placement across a half-box')
+        r,t = kabsch_fit(centers[sites], anchor[0]+delta)
+        for a in piece['atoms']:
+            if a in placed:
+                raise ValueError('Placement pieces overlap')
+            placed[a] = source[a]['xyz'] @ r + t
+    if set(placed) != set(source):
+        raise ValueError('Placement does not cover the source template')
+    return placed
+
+

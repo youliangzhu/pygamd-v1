@@ -720,3 +720,44 @@ def refine_reactive_geometry(
         "before": before,
         "after": after,
     }
+
+
+def refine_template_graph(config_file, document, output, stage, options):
+    """Initialize, refine or audit an immutable declared atom graph.
+
+    The same geometry engine consumes template/port data for any material.
+    This stage never changes atom identity, chemical topology or parameters.
+    """
+    from pathlib import Path
+    import time
+    from multiscale.core.records import file_hash, write_json
+    config_file = Path(config_file).resolve()
+    base = config_file.parent
+    from .network_geometry import Graph, initialize, load_coordinates, audit, relax, save_npz, write_gro, SCHEMA
+    source=Path(options.get('graph') or base/document['output']['directory']).resolve()
+    if source==output or source in output.parents:
+        raise ValueError('Geometry output must be separate from the chemical graph')
+    graph=Graph(source)
+    if graph.model['provenance']['config_sha256'] != file_hash(config_file):
+        raise ValueError('Geometry configuration differs from the graph construction configuration')
+    output.mkdir(parents=True,exist_ok=True); start=time.monotonic()
+    resume=options.get('resume')
+    if stage=='audit' and not resume:
+        raise ValueError('Audit requires an identity-bearing coordinate checkpoint')
+    xyz,placement=(load_coordinates(resume,graph),{'resumed_from':str(resume),'sha256':file_hash(resume)}) if resume else initialize(graph)
+    initial=audit(graph,xyz)
+    save_npz(output/'initial_coordinates.npz',graph,xyz); write_json(output/'initial_audit.json',initial)
+    optimization={'run':False}
+    if stage=='relax':
+        limits=options.get('stage_iterations',(150,150,210,210))
+        if len(limits)!=4 or any(type(n) is not int or n<0 for n in limits):
+            raise ValueError('Four nonnegative stage iteration counts required')
+        xyz,optimization=relax(graph,xyz,output,limits,options.get('time_limit',900),options.get('chunk_iterations',30),options.get('stage_names'))
+    final=audit(graph,xyz); save_npz(output/'coordinates.npz',graph,xyz); write_gro(output/'coordinates.gro',graph,xyz)
+    result={'schema':SCHEMA,'ok':True,'entrypoint':'multiscale.cg2aa.run_cg2aa','stage':stage,
+            'coordinates_generated':True,'completed_requested_stage':stage,'initial_audit':initial,'final_audit':final,
+            'restricted_geometry_gates_pass':final['restricted_geometry_gates_pass'],'input_graph_sha256':graph.input_hashes,
+            'initialization':placement,'optimization':optimization,'elapsed_seconds':time.monotonic()-start,
+            'md_ready':False,'forcefield_ready':False}
+    write_json(output/'geometry_report.json',result)
+    return result

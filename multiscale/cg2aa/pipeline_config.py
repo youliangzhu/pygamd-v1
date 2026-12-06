@@ -266,6 +266,11 @@ def load_pipeline_config(path: str | Path) -> dict[str, Any]:
         raise ValueError("CG-to-AA configuration root must be a JSON object")
     if raw.get("schema") != SCHEMA:
         raise ValueError(f"schema must be {SCHEMA!r}, got {raw.get('schema')!r}")
+    if "assembly" in raw:
+        from .template_config import validate_document
+        validate_document(raw, config_path.parent)
+        return {**raw, "xml": raw["input"]["cg_xml"], "_base_dir": str(config_path.parent),
+                "_config_path": str(config_path), "_resolved_configuration": deepcopy(raw)}
     _reject_unknown_keys(raw, {"schema", "name", "input", "units", "templates", "placement", "reactions", "hydrogens", "force_field", "output"}, "configuration")
 
     base = config_path.parent

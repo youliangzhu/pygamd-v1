@@ -2,13 +2,33 @@
 PYGAMD - Python GPU-Accelerated Molecular Dynamics Software
 VERSION 1
 COPYRIGHT
-	PYGAMD Copyright (c) (2021) You-Liang Zhu, Zhong-Yuan Lu
+	PYGAMD Copyright (c) (2025) You-Liang Zhu
 LICENSE
 	This program is a free software: you can redistribute it and/or
 	modify it under the terms of the GNU General Public License.
+	This program is distributed in the hope that it will be useful,
+	but WITHOUT ANY WARRANTY; without even the implied warranty of
+	MERCHANT ABILITY or FITNESS FOR A PARTICULAR PURPOSE.
 	See the General Public License v3 for more details.
+	You should have received a copy of the GNU General Public License
+	along with this program. If not, see <http://www.gnu.org/licenses/>.
+DISCLAIMER
+	The authors of PYGAMD do not guarantee that this program and its
+	derivatives are free from error. In no event shall the copyright
+	holder or contributors be liable for any indirect, incidental,
+	special, exemplary, or consequential loss or damage that results
+	from its use. We also have no responsibility for providing the
+	service of functional extension of this program to general users.
+USER OBLIGATION
+	If any results obtained with PyGAMD are published in the scientific
+	literature, the users have an obligation to distribute this program
+	and acknowledge our efforts by citing the paper "J. Xu, S. Guo, M. Zhen,
+	Z. Yu, Y. Zhu, G. Milano, and Z. Lu, PyGAMD: Python graphics processing
+	unit accelerated molecular dynamics software, MGE Adv. 2025, 3, e70019"
+	in their article.
 CORRESPONDENCE
-	Dr. You-Liang Zhu  Email: ylzhu@pygamd.com
+	Dr. You-Liang Zhu
+	Email: ylzhu@pygamd.com
 '''
 
 # -----------------------------------------------------------------------------
@@ -44,6 +64,7 @@ import math
 import numpy as np
 
 import pygamd.plists.clist as clist
+from pygamd.plists.skin import affine_parameters, AFFINE_CHECK_SOURCE
 from pygamd.backend.cupy import import_cupy
 from pygamd.profiler import prof
 from pygamd import engine_metrics as _sp   # engine metrics opt-in counters
@@ -387,6 +408,8 @@ class nlist:
 		self._built = False
 		self._last_check_call = -1
 		self._last_box = None
+		self._build_box = None
+		self._k_check_affine = None
 		self.call = 0
 		self.did_gpu_check_this_call = False
 		self.did_rebuild_this_call = False
@@ -416,6 +439,9 @@ class nlist:
 		cu = getattr(self.info, "cu", None)
 		topology = getattr(cu, "topology", {}) if cu is not None else {}
 
+		if "pair" in kinds and "pair" in topology:
+			for a, b in topology["pair"].host_tags[:, :2]:
+				self._add_excl_pair(excl_sets, a, b)
 		if "bond" in kinds and "bond" in topology:
 			for a, b in topology["bond"].host_tags[:, :2]:
 				self._add_excl_pair(excl_sets, a, b)
@@ -526,6 +552,7 @@ class nlist:
 		prof.count("nlist_periodic_check")
 		self._last_check_call = self.call
 		b = self.info.box
+		box_changed = self._last_box != (b[0], b[1], b[2])
 		self._last_box = (b[0], b[1], b[2])
 
 		# rebuild reason classification (diagnostic only; does not change behavior):
@@ -533,21 +560,35 @@ class nlist:
 		#   periodic_check    -> first build / structural (not yet built)
 		#   displacement      -> a particle moved > rbuff/2 since last build
 		#   width_realloc     -> extra build iteration due to capacity overflow
+		# Under NPT, account for accumulated box strain AND nonaffine motion
+		# relative to the last BUILD. Small box changes can safely reuse the skin.
 		need_rebuild = bool(build_list) or (not self._built)
+		affine = self._built and self._build_box != tuple(b)
+		if affine:
+			affine_args, safe_budget = affine_parameters(b, self._build_box, self.rcut, self.rbuff)
+			need_rebuild = need_rebuild or not safe_budget
 		rebuild_reason = ("forced" if build_list else
-		                  ("periodic_check" if not self._built else None))
+		                  ("periodic_check" if not self._built else
+		                   ("box_changed" if box_changed else None)))
 		if not need_rebuild:
 			cp = self.cp
 			self.d_situation.fill(0)
 			use_prof = bool(_sp.ENABLED and self._k_check_prof is not None)
 			kern = self._k_check_prof if use_prof else self._k_check
+			check_args = (np.float32(self.rbuff_half_rsq), self.d_situation)
+			if affine:
+				if self._k_check_affine is None:
+					self._k_check_affine = cp.RawKernel(AFFINE_CHECK_SOURCE, 'affine_skin_check')
+				kern = self._k_check_affine
+				check_args = (*affine_args, self.d_situation)
+				use_prof = False
 			prof.begin("nlist_check_build_kernel")
 			if _lt.LAUNCH: _lt.launch("nlist_check_kernel")
 			if _t.ENABLED: _t.gpu_begin("nlist_check_kernel")
 			kern((self.nblocks,), (self.block_size,),
 			     (np.int32(self.info.npa), self._dev("pos", "d_pos"),
 			      self._dev("box", "d_box"), self.d_last_pos.ravel(),
-			      np.float32(self.rbuff_half_rsq), self.d_situation))
+			      *check_args))
 			if _t.ENABLED: _t.gpu_end("nlist_check_kernel")
 			prof.end("nlist_check_build_kernel")
 			prof.begin("nlist_check_sync")
@@ -576,6 +617,7 @@ class nlist:
 
 	def _rebuild(self, timestep, reason="forced"):
 		cp = self.cp
+		self._build_box = tuple(float(x) for x in self.info.box)
 		self.did_rebuild_this_call = True
 		self.rebuild_count += 1
 		if _sp.ENABLED:

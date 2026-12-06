@@ -16,9 +16,9 @@ def _with_backend(summary: dict[str, Any], backend: str) -> dict[str, Any]:
     return data
 
 
-def run_cg2aa(config: str | Path) -> dict[str, Any]:
+def run_cg2aa(config: str | Path, **options) -> dict[str, Any]:
     """Run the packaged pipeline and annotate the summary."""
-    return _with_backend(run_pipeline(config), "internal")
+    return _with_backend(run_pipeline(config, **options), "internal")
 
 
 def main(argv: list[str] | None = None) -> int:

@@ -2,7 +2,7 @@
 PYGAMD - Python GPU-Accelerated Molecular Dynamics Software
 VERSION 1
 COPYRIGHT
-	PYGAMD Copyright (c) (2021) You-Liang Zhu, Zhong-Yuan Lu
+	PYGAMD Copyright (c) (2025) You-Liang Zhu
 LICENSE
 	This program is a free software: you can redistribute it and/or
 	modify it under the terms of the GNU General Public License.
@@ -20,11 +20,12 @@ DISCLAIMER
 	from its use. We also have no responsibility for providing the
 	service of functional extension of this program to general users.
 USER OBLIGATION
-	If any results obtained with PYGAMD are published in the scientific
+	If any results obtained with PyGAMD are published in the scientific
 	literature, the users have an obligation to distribute this program
-	and acknowledge our efforts by citing the paper "Y.-L. Zhu, H. Liu,
-	Z.-W. Li, H.-J. Qian, G. Milano, and Z.-Y. Lu, J. Comput. Chem. 2013,
-	34, 2197-2211" in their article.
+	and acknowledge our efforts by citing the paper "J. Xu, S. Guo, M. Zhen,
+	Z. Yu, Y. Zhu, G. Milano, and Z. Lu, PyGAMD: Python graphics processing
+	unit accelerated molecular dynamics software, MGE Adv. 2025, 3, e70019"
+	in their article.
 CORRESPONDENCE
 	Dr. You-Liang Zhu
 	Email: ylzhu@pygamd.com
@@ -48,7 +49,7 @@ class read_xml:
                                'molecule': False, 'init': False, 'cris': False,
                                'orientation': False, 'quaternion': False,
                                'rotation': False, 'inert': False, 'asphere': False,
-                               'patch': False, 'bond': False, 'angle': False,
+                               'patch': False, 'pair': False, 'bond': False, 'angle': False,
                                'dihedral': False, 'vsite': False}
         self.init_data()
         self.read_file(filename)
@@ -320,6 +321,18 @@ class read_xml:
                         self.read_indicator['patch'] = True
                     continue
 
+                if element.tag == "pair":
+                    self.reset_params()
+                    self.pair_read = True
+                    if self.invariant_data:
+                        self.read_indicator['pair'] = True
+                    tokens = (element.text or "").split()
+                    if len(tokens) % 3:
+                        raise ValueError("pair entries must be: type tag_i tag_j")
+                    for i in range(0, len(tokens), 3):
+                        self.pair.append([tokens[i], int(tokens[i+1]), int(tokens[i+2])])
+                    continue
+
                 if element.tag == "bond":
                     self.reset_params()
                     self.bond_read = True
@@ -561,6 +574,8 @@ class read_xml:
             self.asphere = []
         if not self.read_indicator['patch']:
             self.patch = []
+        if not self.read_indicator['pair']:
+            self.pair = []
         if not self.read_indicator['bond']:
             self.bond = []
         if not self.read_indicator['angle']:
@@ -597,6 +612,7 @@ class read_xml:
         self.inert_read = False
         self.asphere_read = False
         self.patch_read = False
+        self.pair_read = False
         self.bond_read = False
         self.angle_read = False
         self.dihedral_read = False

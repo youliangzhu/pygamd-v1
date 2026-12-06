@@ -12,15 +12,11 @@ PUBLIC_MODULES: tuple[tuple[str, str], ...] = (
     ("json_config", "multiscale.aa2cg.json_config"),
     ("workflow", "multiscale.aa2cg.workflow"),
     ("gromacs", "multiscale.aa2cg.gromacs"),
-    ("gromacs_dump", "multiscale.aa2cg.gromacs_dump"),
-    ("tpr_dump", "multiscale.aa2cg.tpr_dump"),
     ("mapper", "multiscale.aa2cg.mapper"),
     ("exporters.galamost.xml_writer", "multiscale.aa2cg.exporters.galamost.xml_writer"),
     ("exporters.galamost.aux_writer", "multiscale.aa2cg.exporters.galamost.aux_writer"),
     ("exporters.gromacs.writer", "multiscale.aa2cg.exporters.gromacs.writer"),
     ("exporters.lammps.writer", "multiscale.aa2cg.exporters.lammps.writer"),
-    ("rdf", "multiscale.aa2cg.rdf"),
-    ("trajectory", "multiscale.aa2cg.trajectory"),
 )
 
 
@@ -45,11 +41,10 @@ def aa2cg_internal_status() -> dict[str, Any]:
         "modules_inside_package": all(item["inside_package"] for item in modules),
         "mapping_backend_internal": True,
         "exporter_backends_internal": True,
-        "rdf_backend_internal": True,
     }
     return {
         "ok": all(checks.values()),
-        "scope": "AA-to-CG JSON configuration, CGSystem construction, selected exporters, and optional RDF analysis are packaged in Multiscale",
+        "scope": "AA-to-CG JSON configuration, CGSystem construction, and selected exporters are packaged in Multiscale",
         "checks": checks,
         "modules": modules,
         "release_status": "public-self-contained",

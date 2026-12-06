@@ -23,7 +23,6 @@ def _collect_run_dir(run_dir: str | Path) -> dict[str, Any]:
         "gromacs_top": ["gromacs/topol.top", "aa2cg_export_gromacs/topol.top"],
         "lammps_data": ["lammps/system.data", "aa2cg_export_lammps/system.data"],
         "lammps_input": ["lammps/in.cg", "aa2cg_export_lammps/in.cg"],
-        "rdf_report": ["rdf/rdf_report.json", "aa2cg_rdf/rdf_report.json"],
     }
     for key, candidates in known.items():
         for rel in candidates:

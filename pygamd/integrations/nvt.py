@@ -2,7 +2,7 @@
 PYGAMD - Python GPU-Accelerated Molecular Dynamics Software
 VERSION 1
 COPYRIGHT
-	PYGAMD Copyright (c) (2021) You-Liang Zhu, Zhong-Yuan Lu
+	PYGAMD Copyright (c) (2025) You-Liang Zhu
 LICENSE
 	This program is a free software: you can redistribute it and/or
 	modify it under the terms of the GNU General Public License.
@@ -20,11 +20,12 @@ DISCLAIMER
 	from its use. We also have no responsibility for providing the
 	service of functional extension of this program to general users.
 USER OBLIGATION
-	If any results obtained with PYGAMD are published in the scientific
+	If any results obtained with PyGAMD are published in the scientific
 	literature, the users have an obligation to distribute this program
-	and acknowledge our efforts by citing the paper "Y.-L. Zhu, H. Liu,
-	Z.-W. Li, H.-J. Qian, G. Milano, and Z.-Y. Lu, J. Comput. Chem. 2013,
-	34, 2197-2211" in their article.
+	and acknowledge our efforts by citing the paper "J. Xu, S. Guo, M. Zhen,
+	Z. Yu, Y. Zhu, G. Milano, and Z. Lu, PyGAMD: Python graphics processing
+	unit accelerated molecular dynamics software, MGE Adv. 2025, 3, e70019"
+	in their article.
 CORRESPONDENCE
 	Dr. You-Liang Zhu
 	Email: ylzhu@pygamd.com
@@ -38,8 +39,7 @@ CORRESPONDENCE
 #   * the group temperature is reduced on the device (two-stage reduction),
 #   * the thermostat variable xi lives in a device scalar d_xi[0] and is updated
 #     by a device kernel; no device->host copy per step, no ci.calculate() per step.
-#   * force is overwritten with force / mass inside the velocity steps, matching
-#     the legacy numba NVT side effect that subsequent firststep calls observe.
+#   * force buffers retain physical forces; each half step divides by mass once.
 #
 # Physics is identical to integrations/nvt.py (Nose-Hoover):
 #   firststep : a = force/m;  dn_inv = 1/(1 + dt/2*xi)
@@ -84,9 +84,6 @@ extern "C" __global__ void nvt_first_step(
 		float ax = force[idx * 3 + 0] / m;
 		float ay = force[idx * 3 + 1] / m;
 		float az = force[idx * 3 + 2] / m;
-		force[idx * 3 + 0] = ax;
-		force[idx * 3 + 1] = ay;
-		force[idx * 3 + 2] = az;
 
 		float dn_inv = 1.0f / (1.0f + 0.5f * dt * xi[0]);
 		float vx = (vel[idx * 4 + 0] + 0.5f * ax * dt) * dn_inv;
@@ -198,9 +195,6 @@ extern "C" __global__ void nvt_second_step(
 		float ax = force[idx * 3 + 0] / m;
 		float ay = force[idx * 3 + 1] / m;
 		float az = force[idx * 3 + 2] / m;
-		force[idx * 3 + 0] = ax;
-		force[idx * 3 + 1] = ay;
-		force[idx * 3 + 2] = az;
 		float x  = xi[0];
 		float vx = vel[idx * 4 + 0];
 		float vy = vel[idx * 4 + 1];
@@ -257,9 +251,6 @@ extern "C" __global__ void nvt_finalize_xi_secondstep(
 		float ax = force[idx * 3 + 0] / m;
 		float ay = force[idx * 3 + 1] / m;
 		float az = force[idx * 3 + 2] / m;
-		force[idx * 3 + 0] = ax;
-		force[idx * 3 + 1] = ay;
-		force[idx * 3 + 2] = az;
 		float vx = vel[idx * 4 + 0];
 		float vy = vel[idx * 4 + 1];
 		float vz = vel[idx * 4 + 2];
@@ -319,9 +310,6 @@ extern "C" __global__ void nvt_finalize_xi_secondstep_safe(
 		float ax = force[idx * 3 + 0] / m;
 		float ay = force[idx * 3 + 1] / m;
 		float az = force[idx * 3 + 2] / m;
-		force[idx * 3 + 0] = ax;
-		force[idx * 3 + 1] = ay;
-		force[idx * 3 + 2] = az;
 		float vx = vel[idx * 4 + 0];
 		float vy = vel[idx * 4 + 1];
 		float vz = vel[idx * 4 + 2];

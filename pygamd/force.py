@@ -2,7 +2,7 @@
 PYGAMD - Python GPU-Accelerated Molecular Dynamics Software
 VERSION 1
 COPYRIGHT
-	PYGAMD Copyright (c) (2021) You-Liang Zhu, Zhong-Yuan Lu
+	PYGAMD Copyright (c) (2025) You-Liang Zhu
 LICENSE
 	This program is a free software: you can redistribute it and/or
 	modify it under the terms of the GNU General Public License.
@@ -12,6 +12,20 @@ LICENSE
 	See the General Public License v3 for more details.
 	You should have received a copy of the GNU General Public License
 	along with this program. If not, see <http://www.gnu.org/licenses/>.
+DISCLAIMER
+	The authors of PYGAMD do not guarantee that this program and its
+	derivatives are free from error. In no event shall the copyright
+	holder or contributors be liable for any indirect, incidental,
+	special, exemplary, or consequential loss or damage that results
+	from its use. We also have no responsibility for providing the
+	service of functional extension of this program to general users.
+USER OBLIGATION
+	If any results obtained with PyGAMD are published in the scientific
+	literature, the users have an obligation to distribute this program
+	and acknowledge our efforts by citing the paper "J. Xu, S. Guo, M. Zhen,
+	Z. Yu, Y. Zhu, G. Milano, and Z. Lu, PyGAMD: Python graphics processing
+	unit accelerated molecular dynamics software, MGE Adv. 2025, 3, e70019"
+	in their article.
 CORRESPONDENCE
 	Dr. You-Liang Zhu
 	Email: ylzhu@pygamd.com
@@ -41,6 +55,9 @@ CORRESPONDENCE
 
 from pygamd import forces
 from pygamd import plist
+from enum import IntEnum
+import math
+import numpy as np
 
 
 class nonbonded:
@@ -82,18 +99,24 @@ class nonbonded_c:
 	'''Charged non-bonded pair force (CuPy RawKernel).
 
 	Use func='lj_coulomb' for the pygamd-numba-compatible cutoff Coulomb,
+	func='lj_coulomb_shift' with setCoulomb for GALAMOST polynomial smoothing,
 	func='lj_coulomb_erfc' / 'coulomb_erfc' as the real-space partner of
 	pygamd.force.pppm(...), or pass a custom pygamd.potentials.pair_charge(...).
 	'''
 
 	def __init__(self, info, rcut, func, exclusion=None):
 		exclusion = plist.normalize_exclusion(exclusion)
-		nl = info.find_plist(rcut, exclusion)
+		tiles = (isinstance(func, str) and func == "lj_coulomb_erfc"
+		         and plist._select_pairlist_algorithm(info) == "cluster_pair"
+		         and forces.pair._use_cluster_tiles(info))
+		nl = info.find_plist(rcut, exclusion, tiles=True) if tiles else info.find_plist(rcut, exclusion)
 		if nl is None:
-			nl = plist.neighbor(info, rcut, exclusion)
+			nl = plist.neighbor(info, rcut, exclusion, tiles=tiles)
 			info.plist.append(nl)
 		self.info = info
 		self.data = forces.pair.pair_charge(info, nl, func)
+		if self.data.param_style in ("lj_coulomb", "lj_coulomb_erfc"):
+			info._lj_coulomb_pair_source = self.data
 		self.name = "force"
 		self.subname = "nonbonded_c"
 		self.check = [False for i in range(self.info.ntypes * self.info.ntypes)]
@@ -101,6 +124,13 @@ class nonbonded_c:
 
 	def setParams(self, type_i, type_j, param):
 		self.data.setParams(type_i, type_j, param, self.check)
+
+	def setEnergy_shift(self, enabled=True):
+		self.data.setEnergy_shift(enabled)
+
+	def setCoulomb(self, rcut, rshift, epsilonr):
+		"""For lj_coulomb_shift: global Coulomb cutoff, smoothing radius, dielectric."""
+		self.data.setCoulomb(rcut, rshift, epsilonr)
 
 	def compute(self, timestep):
 		if self.first_compute:
@@ -117,8 +147,51 @@ class nonbonded_c:
 					                   ' and type ', self.info.typemap[j], ' has not been set!')
 
 
+class LJCoulombShiftForce(nonbonded_c):
+	"""GALAMOST-style parameter setters on PyGAMD's charged pair backend.
+
+	The constructor takes a neighbor-list cutoff, not a GALAMOST NeighborList.
+	Charges use PyGAMD's elementary-charge units (nm, kJ/mol).
+	"""
+	def __init__(self, info, rcut, exclusion=None):
+		super().__init__(info, rcut, "lj_coulomb_shift", exclusion)
+
+	def setParams(self, type_i, type_j, epsilon, sigma, alpha, rcut, rshift):
+		super().setParams(type_i, type_j, [epsilon, sigma, alpha, rcut, rshift])
+
+
 # `pygamd.force.pair(...)` is the same CuPy RawKernel pair force as nonbonded.
 pair = nonbonded
+
+
+class lj_coulomb_pair:
+	'''Explicit 1-4 LJ+Coulomb force, with GALAMOST-compatible divisors.
+
+	Reads <pair> / MST pair topology. Inherits atom-type coefficients from
+	`nonbonded` (or the last constructed built-in LJ nonbonded_c force).
+	The 1-4 LJ energy is unshifted by default, independently of the
+	ordinary nonbonded shift. Use set_energy_shift(True) to enable it.
+	Standalone use requires setParams. Native charges are in e; use
+	coulomb_const=1.0 only for already scaled GALAMOST charges.
+	'''
+	def __init__(self, info, nonbonded=None, coulomb_const=None):
+		self.info = info
+		self.data = forces.lj_coulomb_pair.lj_coulomb_pair(info, nonbonded, coulomb_const)
+		self.name = "force"
+		self.subname = "lj_coulomb_pair"
+
+	def setParams(self, type_i, type_j, param):
+		self.data.setParams(type_i, type_j, param)
+
+	def set_divided_factor_VDWELEC(self, *args):
+		self.data.setDividedFactorVDWELEC(*args)
+
+	def set_energy_shift(self, enabled=True):
+		'''Explicitly enable or disable the 1-4 LJ energy shift.'''
+		self.data.setEnergy_shift(enabled)
+
+	def compute(self, timestep):
+		self.data.calculate(timestep)
 
 
 class pppm:
@@ -127,6 +200,11 @@ class pppm:
 	Pair it with nonbonded_c(func='lj_coulomb_erfc' or 'coulomb_erfc') using the
 	same kappa/epsilonr.  The force is additive and accumulates the long-range
 	Coulomb contribution into the global force buffer.
+	Its potential includes the mesh energy, the Ewald self term
+	-coulomb_const/epsilonr*kappa/sqrt(pi)*sum(q_i**2), and exclusion corrections.
+	The scalar pressure includes the reciprocal mesh virial and exclusion
+	corrections. Mesh virial entries are uniform bookkeeping shares for global
+	pressure, not a spatially resolved per-particle stress tensor.
 	'''
 
 	def __init__(self, info, grid=None, mesh_spacing=1.0, kappa=None, rcut=None,
@@ -219,7 +297,7 @@ class angle:
 
 
 class dihedral:
-	'''Dihedral force (CuPy RawKernel): built-in periodic/harmonic or custom device potential.'''
+	'''Dihedral force: periodic, harmonic, amber_cosine, opls_cosine or custom CUDA.'''
 
 	def __init__(self, info, func="periodic"):
 		self.info = info
@@ -243,7 +321,6 @@ class dihedral:
 		for tid in range(len(tm)):
 			if not self.check[tid]:
 				raise RuntimeError("Error! parameters for dihedral type '%s' have not been set!" % tm[tid])
-
 
 class dpd:
 	'''DPD pairwise force (CuPy RawKernel): conservative + dissipative + random

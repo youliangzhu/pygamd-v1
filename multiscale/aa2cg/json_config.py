@@ -3,12 +3,11 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-import importlib.util
 import json
 from pathlib import Path
-import shutil
 from typing import Any
 
+from .gromacs import parse_gro, read_aa_topology
 from .model import AngleGroup, BeadMapping, BondGroup, MappingSpec, TopologySpec
 
 SCHEMA = "multiscale.aa2cg.v1"
@@ -23,31 +22,10 @@ class ExportTarget:
 
 
 @dataclass(frozen=True)
-class RDFRunConfig:
-    enabled: bool
-    trajectory: Path | None
-    directory: Path
-    start: int = 0
-    stop: int | None = None
-    stride: int = 1
-    max_frames: int | None = None
-    progress_every: int = 1
-    progress_pairs: bool = False
-    trajectory_engine: str = "mdanalysis"
-    histogram_engine: str = "numpy"
-    mode: str = "auto"
-    pairs: str | list[list[str]] = "all"
-    rmax_nm: float = 2.0
-    bin_width_nm: float = 0.01
-    exclude_bonded_pairs: bool = True
-    exclude_angle_endpoints: bool = True
-
-
-@dataclass(frozen=True)
 class AA2CGConfig:
     path: Path
     name: str
-    topology_tpr: Path
+    topology_top: Path
     coordinates_gro: Path
     mapping: MappingSpec
     topology: TopologySpec
@@ -57,9 +35,6 @@ class AA2CGConfig:
     galamost: ExportTarget
     gromacs: ExportTarget
     lammps: ExportTarget
-    rdf: RDFRunConfig
-    gmx_bin: str
-    keep_topology_dump: bool
 
     def to_summary(self) -> dict[str, Any]:
         return {
@@ -67,9 +42,8 @@ class AA2CGConfig:
             "config": str(self.path),
             "name": self.name,
             "inputs": {
-                "topology_tpr": str(self.topology_tpr),
+                "topology_top": str(self.topology_top),
                 "coordinates_gro": str(self.coordinates_gro),
-                "trajectory": str(self.rdf.trajectory) if self.rdf.trajectory else None,
             },
             "mapping": {
                 "molecule": self.mapping.name,
@@ -89,25 +63,8 @@ class AA2CGConfig:
                 "gromacs": {"enabled": self.gromacs.enabled, "directory": str(self.gromacs.directory)},
                 "lammps": {"enabled": self.lammps.enabled, "directory": str(self.lammps.directory)},
             },
-            "rdf": {
-                "enabled": self.rdf.enabled,
-                "directory": str(self.rdf.directory),
-                "trajectory_required": self.rdf.enabled,
-                "trajectory": str(self.rdf.trajectory) if self.rdf.trajectory else None,
-                "mode": self.rdf.mode,
-                "rmax_nm": self.rdf.rmax_nm,
-                "bin_width_nm": self.rdf.bin_width_nm,
-            },
             "runtime": {
-                "gmx_bin": self.gmx_bin,
-                "gmx_available": _command_available(self.gmx_bin),
-                "mdanalysis_available": _mdanalysis_available(),
-                "topology_reader": (
-                    "gmx_dump"
-                    if _command_available(self.gmx_bin)
-                    else ("mdanalysis" if _mdanalysis_available() else None)
-                ),
-                "keep_topology_dump": self.keep_topology_dump,
+                "topology_reader": "gromacs_top_text",
             },
             "input_contract": {
                 "coordinates_used_as_is": True,
@@ -116,7 +73,7 @@ class AA2CGConfig:
             },
         }
 
-    def to_resolved_dict(self, *, gmx_bin: str | None = None) -> dict[str, Any]:
+    def to_resolved_dict(self) -> dict[str, Any]:
         bead_type_by_name = {
             bead_name: bead_type
             for bead_type, bead_names in self.topology.cgtypes.items()
@@ -131,34 +88,6 @@ class AA2CGConfig:
             )
             if target.enabled
         ]
-        rdf: bool | dict[str, Any]
-        if not self.rdf.enabled:
-            rdf = False
-        else:
-            rdf = {
-                "trajectory": str(self.rdf.trajectory),
-                "directory": str(self.rdf.directory),
-                "frames": {
-                    "start": self.rdf.start,
-                    "stop": self.rdf.stop,
-                    "stride": self.rdf.stride,
-                    "max": self.rdf.max_frames,
-                },
-                "range": {
-                    "max_nm": self.rdf.rmax_nm,
-                    "bin_nm": self.rdf.bin_width_nm,
-                },
-                "pairs": self.rdf.pairs,
-                "mode": self.rdf.mode,
-                "exclusions": {
-                    "bonded_pairs": self.rdf.exclude_bonded_pairs,
-                    "angle_endpoints": self.rdf.exclude_angle_endpoints,
-                },
-                "trajectory_engine": self.rdf.trajectory_engine,
-                "histogram_engine": self.rdf.histogram_engine,
-                "progress_every": self.rdf.progress_every,
-                "progress_pairs": self.rdf.progress_pairs,
-            }
         return {
             "schema": RESOLVED_SCHEMA,
             "resolved": True,
@@ -167,7 +96,7 @@ class AA2CGConfig:
                 "schema": SCHEMA,
                 "name": self.name,
                 "input": {
-                    "tpr": str(self.topology_tpr),
+                    "top": str(self.topology_top),
                     "gro": str(self.coordinates_gro),
                 },
                 "model": {
@@ -205,11 +134,6 @@ class AA2CGConfig:
                     },
                     "gromacs": {"directory": str(self.gromacs.directory)},
                     "lammps": {"directory": str(self.lammps.directory)},
-                },
-                "rdf": rdf,
-                "runtime": {
-                    "gmx_bin": gmx_bin or self.gmx_bin,
-                    "keep_topology_dump": self.keep_topology_dump,
                 },
             },
             "input_contract": {
@@ -249,18 +173,6 @@ def _boolean(value: Any, label: str, *, default: bool) -> bool:
     return value
 
 
-def _integer(value: Any, label: str, *, default: int | None = None, minimum: int | None = None) -> int | None:
-    if value is None:
-        result = default
-    elif isinstance(value, bool) or not isinstance(value, int):
-        raise ValueError(f"{label} must be an integer or null")
-    else:
-        result = value
-    if result is not None and minimum is not None and result < minimum:
-        raise ValueError(f"{label} must be >= {minimum}")
-    return result
-
-
 def _number(value: Any, label: str, *, default: float, positive: bool = False) -> float:
     if value is None:
         result = float(default)
@@ -285,20 +197,6 @@ def _output_path(output_root: Path, value: Any, default: str, label: str) -> Pat
     if not path.is_absolute():
         path = output_root / path
     return path.resolve()
-
-
-def _command_available(command: str) -> bool:
-    candidate = Path(command).expanduser()
-    if candidate.is_absolute() or candidate.parent != Path("."):
-        return candidate.is_file()
-    return shutil.which(command) is not None
-
-
-def _mdanalysis_available() -> bool:
-    try:
-        return importlib.util.find_spec("MDAnalysis") is not None
-    except (ImportError, ValueError):
-        return False
 
 
 def _formats(value: Any) -> list[str]:
@@ -443,90 +341,6 @@ def _parse_mapping_artifacts(output: dict[str, Any], output_root: Path) -> tuple
     return enabled, directory
 
 
-def _parse_rdf(value: Any, *, base: Path, output_root: Path, type_groups: dict[str, list[str]]) -> RDFRunConfig:
-    if value in (None, False):
-        return RDFRunConfig(enabled=False, trajectory=None, directory=(output_root / "rdf").resolve())
-    if value is True:
-        raise ValueError("rdf must be false or a JSON object containing trajectory")
-    data = _object(value, "rdf")
-    _reject_unknown_keys(
-        data,
-        {"trajectory", "directory", "frames", "range", "pairs", "mode", "exclusions", "trajectory_engine", "histogram_engine", "progress_every", "progress_pairs"},
-        "rdf",
-    )
-    trajectory = _resolve(base, data.get("trajectory"), "rdf.trajectory")
-    directory = _output_path(output_root, data.get("directory"), "rdf", "rdf.directory")
-
-    frames = _object(data.get("frames"), "rdf.frames")
-    _reject_unknown_keys(frames, {"start", "stop", "stride", "max"}, "rdf.frames")
-    start = _integer(frames.get("start"), "rdf.frames.start", default=0, minimum=0)
-    stop = _integer(frames.get("stop"), "rdf.frames.stop", default=None, minimum=0)
-    stride = _integer(frames.get("stride"), "rdf.frames.stride", default=1, minimum=1)
-    max_frames = _integer(frames.get("max"), "rdf.frames.max", default=None, minimum=1)
-    assert start is not None and stride is not None
-    if stop is not None and stop < start:
-        raise ValueError("rdf.frames.stop must be greater than or equal to rdf.frames.start")
-
-    range_data = _object(data.get("range"), "rdf.range")
-    _reject_unknown_keys(range_data, {"max_nm", "bin_nm"}, "rdf.range")
-    rmax_nm = _number(range_data.get("max_nm"), "rdf.range.max_nm", default=2.0, positive=True)
-    bin_width_nm = _number(range_data.get("bin_nm"), "rdf.range.bin_nm", default=0.01, positive=True)
-    if bin_width_nm >= rmax_nm:
-        raise ValueError("rdf.range.bin_nm must be smaller than rdf.range.max_nm")
-
-    pairs = data.get("pairs", "all")
-    if pairs != "all":
-        if not isinstance(pairs, list):
-            raise ValueError("rdf.pairs must be 'all' or an array of [type1, type2] pairs")
-        normalized: list[list[str]] = []
-        known_types = set(type_groups)
-        for index, row in enumerate(pairs):
-            if not isinstance(row, list) or len(row) != 2:
-                raise ValueError(f"rdf.pairs[{index}] must contain two bead type names")
-            left = _string(row[0], f"rdf.pairs[{index}][0]")
-            right = _string(row[1], f"rdf.pairs[{index}][1]")
-            unknown = [item for item in (left, right) if item not in known_types]
-            if unknown:
-                raise ValueError(f"rdf pair refers to unknown bead type(s): {', '.join(unknown)}")
-            normalized.append([left, right])
-        pairs = normalized
-
-    mode = _string(data.get("mode", "auto"), "rdf.mode").lower().replace("-", "_")
-    if mode not in {"auto", "topology", "intermolecular", "all"}:
-        raise ValueError("rdf.mode must be one of: auto, topology, intermolecular, all")
-    trajectory_engine = _string(data.get("trajectory_engine", "mdanalysis"), "rdf.trajectory_engine").lower()
-    if trajectory_engine != "mdanalysis":
-        raise ValueError("rdf.trajectory_engine currently supports only 'mdanalysis'")
-    histogram_engine = _string(data.get("histogram_engine", "numpy"), "rdf.histogram_engine").lower()
-    histogram_engine = histogram_engine.replace("-", "").replace("_", "")
-    if histogram_engine not in {"numpy", "python", "kdtree"}:
-        raise ValueError("rdf.histogram_engine must be 'numpy', 'python', or 'kdtree'")
-
-    exclusions = _object(data.get("exclusions"), "rdf.exclusions")
-    _reject_unknown_keys(exclusions, {"bonded_pairs", "angle_endpoints"}, "rdf.exclusions")
-    progress_every = _integer(data.get("progress_every"), "rdf.progress_every", default=1, minimum=0)
-    assert progress_every is not None
-    return RDFRunConfig(
-        enabled=True,
-        trajectory=trajectory,
-        directory=directory,
-        start=start,
-        stop=stop,
-        stride=stride,
-        max_frames=max_frames,
-        progress_every=progress_every,
-        progress_pairs=_boolean(data.get("progress_pairs"), "rdf.progress_pairs", default=False),
-        trajectory_engine=trajectory_engine,
-        histogram_engine=histogram_engine,
-        mode=mode,
-        pairs=pairs,
-        rmax_nm=rmax_nm,
-        bin_width_nm=bin_width_nm,
-        exclude_bonded_pairs=_boolean(exclusions.get("bonded_pairs"), "rdf.exclusions.bonded_pairs", default=True),
-        exclude_angle_endpoints=_boolean(exclusions.get("angle_endpoints"), "rdf.exclusions.angle_endpoints", default=True),
-    )
-
-
 def load_aa2cg_config(path: str | Path, *, require_files: bool = True) -> AA2CGConfig:
     config_path = Path(path).expanduser().resolve()
     if not config_path.is_file():
@@ -539,12 +353,15 @@ def load_aa2cg_config(path: str | Path, *, require_files: bool = True) -> AA2CGC
         raise ValueError("AA-to-CG configuration root must be a JSON object")
     if raw.get("schema") != SCHEMA:
         raise ValueError(f"schema must be {SCHEMA!r}, got {raw.get('schema')!r}")
-    _reject_unknown_keys(raw, {"schema", "name", "input", "model", "output", "rdf", "runtime"}, "configuration")
+    legacy_rdf = raw.pop("rdf", None)
+    if legacy_rdf is not None and legacy_rdf is not False:
+        raise ValueError("Remove the 'rdf' block from the AA-to-CG configuration and compute RDF with the analysis program")
+    _reject_unknown_keys(raw, {"schema", "name", "input", "model", "output", "runtime"}, "configuration")
 
     base = config_path.parent
     input_data = _object(raw.get("input"), "input")
-    _reject_unknown_keys(input_data, {"tpr", "gro"}, "input")
-    topology_tpr = _resolve(base, input_data.get("tpr"), "input.tpr")
+    _reject_unknown_keys(input_data, {"top", "gro"}, "input")
+    topology_top = _resolve(base, input_data.get("top"), "input.top")
     coordinates_gro = _resolve(base, input_data.get("gro"), "input.gro")
 
     model = _object(raw.get("model"), "model")
@@ -581,16 +398,10 @@ def load_aa2cg_config(path: str | Path, *, require_files: bool = True) -> AA2CGC
         label="output.lammps",
     )
 
-    rdf = _parse_rdf(raw.get("rdf", False), base=base, output_root=output_root, type_groups=type_groups)
-    runtime = _object(raw.get("runtime"), "runtime")
-    _reject_unknown_keys(runtime, {"gmx_bin", "keep_topology_dump"}, "runtime")
-    gmx_bin = _string(runtime.get("gmx_bin", "gmx"), "runtime.gmx_bin")
-    keep_topology_dump = _boolean(runtime.get("keep_topology_dump"), "runtime.keep_topology_dump", default=False)
+    _reject_unknown_keys(_object(raw.get("runtime"), "runtime"), set(), "runtime")
 
     if require_files:
-        missing = [item for item in (topology_tpr, coordinates_gro) if not item.is_file()]
-        if rdf.enabled and rdf.trajectory is not None and not rdf.trajectory.is_file():
-            missing.append(rdf.trajectory)
+        missing = [item for item in (topology_top, coordinates_gro) if not item.is_file()]
         if missing:
             joined = "\n".join(f"  - {item}" for item in missing)
             raise ValueError(f"AA-to-CG input file(s) not found:\n{joined}")
@@ -598,7 +409,7 @@ def load_aa2cg_config(path: str | Path, *, require_files: bool = True) -> AA2CGC
     return AA2CGConfig(
         path=config_path,
         name=name,
-        topology_tpr=topology_tpr,
+        topology_top=topology_top,
         coordinates_gro=coordinates_gro,
         mapping=mapping,
         topology=topology,
@@ -608,15 +419,28 @@ def load_aa2cg_config(path: str | Path, *, require_files: bool = True) -> AA2CGC
         galamost=galamost,
         gromacs=gromacs,
         lammps=lammps,
-        rdf=rdf,
-        gmx_bin=gmx_bin,
-        keep_topology_dump=keep_topology_dump,
     )
 
 
 def validate_aa2cg_config(path: str | Path, *, require_files: bool = True) -> dict[str, Any]:
     try:
+        raw = json.loads(Path(path).read_text(encoding="utf-8"))
+        if raw.get("schema") == "multiscale.aa2cg.template.v1":
+            if not require_files:
+                raise ValueError('Atomic template validation requires structure, mapping and topology files')
+            from .template import compile_template_config
+            _, _, report = compile_template_config(path)
+            return {"ok": True, "config": str(Path(path).resolve()),
+                    "backend": "internal", "input_format": "mol2_template",
+                    "gromacs_required": False, "templates": list(report['templates'])}
+        if "model" in raw.get("input", {}):
+            from .coordinates import validate_native_config
+            return validate_native_config(path, require_files=require_files)
         config = load_aa2cg_config(path, require_files=require_files)
+        if require_files:
+            aa_topology = read_aa_topology(config.topology_top)
+            aa_topology.validate_gro(parse_gro(config.coordinates_gro))
+            aa_topology.validate_mapping(config.mapping)
     except Exception as exc:
         return {
             "ok": False,
@@ -624,44 +448,16 @@ def validate_aa2cg_config(path: str | Path, *, require_files: bool = True) -> di
             "error_type": type(exc).__name__,
             "error": str(exc),
         }
-    gmx_available = _command_available(config.gmx_bin) if require_files else True
-    mdanalysis_available = _mdanalysis_available() if require_files else True
     checks = {
         "schema": True,
-        "topology_tpr_exists": config.topology_tpr.is_file() if require_files else True,
-        "coordinates_gro_exists": config.coordinates_gro.is_file() if require_files else True,
+        "aa_topology_matches_coordinates_and_mapping": True if require_files else None,
         "has_beads": bool(config.mapping.beads),
         "has_bead_types": bool(config.topology.cgtypes),
         "topology_references_known_beads": True,
-        "trajectory_present_when_rdf_enabled": (
-            (not config.rdf.enabled or bool(config.rdf.trajectory and config.rdf.trajectory.is_file()))
-            if require_files
-            else True
-        ),
-        # These two are diagnostic capabilities.  Either topology reader is
-        # sufficient; gmx itself is no longer mandatory.
-        "gmx_available": gmx_available,
-        "mdanalysis_available": mdanalysis_available,
-        "topology_reader_available": gmx_available or mdanalysis_available,
-        "mdanalysis_available_when_rdf_enabled": (not config.rdf.enabled) or mdanalysis_available,
     }
-    required_checks = {
-        key: value
-        for key, value in checks.items()
-        if key not in {"gmx_available", "mdanalysis_available"}
-    }
-    warnings: list[str] = []
-    if not gmx_available and mdanalysis_available:
-        warnings.append(
-            f"GROMACS executable is not available: {config.gmx_bin}; binary TPR will be read with MDAnalysis"
-        )
-    elif not gmx_available:
-        warnings.append(
-            f"Neither GROMACS executable {config.gmx_bin!r} nor MDAnalysis is available to read the TPR"
-        )
     return {
-        "ok": all(required_checks.values()),
+        "ok": all(value is not False for value in checks.values()),
         "summary": config.to_summary(),
         "checks": checks,
-        "warnings": warnings,
+        "warnings": [],
     }

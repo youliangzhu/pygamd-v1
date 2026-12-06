@@ -2,7 +2,7 @@
 PYGAMD - Python GPU-Accelerated Molecular Dynamics Software
 VERSION 1
 COPYRIGHT
-	PYGAMD Copyright (c) (2021) You-Liang Zhu, Zhong-Yuan Lu
+	PYGAMD Copyright (c) (2025) You-Liang Zhu
 LICENSE
 	This program is a free software: you can redistribute it and/or
 	modify it under the terms of the GNU General Public License.
@@ -20,11 +20,12 @@ DISCLAIMER
 	from its use. We also have no responsibility for providing the
 	service of functional extension of this program to general users.
 USER OBLIGATION
-	If any results obtained with PYGAMD are published in the scientific
+	If any results obtained with PyGAMD are published in the scientific
 	literature, the users have an obligation to distribute this program
-	and acknowledge our efforts by citing the paper "Y.-L. Zhu, H. Liu,
-	Z.-W. Li, H.-J. Qian, G. Milano, and Z.-Y. Lu, J. Comput. Chem. 2013,
-	34, 2197-2211" in their article.
+	and acknowledge our efforts by citing the paper "J. Xu, S. Guo, M. Zhen,
+	Z. Yu, Y. Zhu, G. Milano, and Z. Lu, PyGAMD: Python graphics processing
+	unit accelerated molecular dynamics software, MGE Adv. 2025, 3, e70019"
+	in their article.
 CORRESPONDENCE
 	Dr. You-Liang Zhu
 	Email: ylzhu@pygamd.com
@@ -40,7 +41,9 @@ adds the smooth reciprocal term with a particle-particle particle-mesh solve:
   2. rfftn(rho) with cuFFT;
   3. multiply by the Ewald Green function with B-spline deconvolution;
   4. irfftn(phi_k) to mesh potential;
-  5. analytic-differentiation force gather from the mesh potential (RawKernel).
+  5. analytic-differentiation force gather and Ewald self-energy subtraction
+     -coulomb_eff*kappa/sqrt(pi)*sum(q_i^2), once per evaluation (RawKernel).
+  6. reciprocal mesh scalar virial, reduced on the GPU for pressure.
 
 The module is additive: it accumulates into d_force and d_virial_potential after
 the application-level zero-force step.  CUDA Graph capture is intentionally not
@@ -106,6 +109,9 @@ def _collect_exclusion_pairs_host(info, exclusion):
 			a, b = b, a
 		pairs.add((a, b))
 
+	if "pair" in kinds and "pair" in topology:
+		for a, b in topology["pair"].host_tags[:, :2]:
+			add_pair(a, b)
 	if "bond" in kinds and "bond" in topology:
 		for a, b in topology["bond"].host_tags[:, :2]:
 			add_pair(a, b)
@@ -118,6 +124,90 @@ def _collect_exclusion_pairs_host(info, exclusion):
 	if not pairs:
 		return np.zeros((0, 2), dtype=np.int32)
 	return np.asarray(sorted(pairs), dtype=np.int32)
+
+
+_GREEN_SRC = r'''
+extern "C" __global__ void pppm_update_green(
+    int nx, int ny, int nz, double dkx, double dky, double dkz,
+    float prefactor, float four_kappa_sq, float inv_six_mesh,
+    const float* window, float* green, float* virial_weight)
+{
+    const long long index = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    const int nz_half = nz / 2 + 1;
+    if (index >= (long long)nx * ny * nz_half) return;
+    const int z = index % nz_half;
+    const int y = (index / nz_half) % ny;
+    const int x = index / ((long long)nz_half * ny);
+    if (index == 0) {
+        green[0] = virial_weight[0] = 0.0f;
+        return;
+    }
+    const float kx = (float)(dkx * (x <= (nx-1)/2 ? x : x-nx));
+    const float ky = (float)(dky * (y <= (ny-1)/2 ? y : y-ny));
+    const float kz = (float)(dkz * z);
+    const float k2 = kx*kx + ky*ky + kz*kz;
+    float w = window[x] * window[nx+y] * window[nx+ny+z];
+    w *= w;
+    w *= w;
+    w *= w;
+    const float g = prefactor * expf(-k2/four_kappa_sq) / k2 / fmaxf(w, 1e-8f);
+    green[index] = g;
+    // The rFFT omits the negative-z conjugate except at DC and even Nyquist.
+    const float multiplicity = (z == 0 || 2*z == nz) ? 1.0f : 2.0f;
+    virial_weight[index] = (g * multiplicity) * (1.0f - k2/(0.5f*four_kappa_sq)) * inv_six_mesh;
+}
+'''
+
+
+_VIRIAL_SRC = r'''
+// Both kernels launch 256 threads. Only lane zero needs the block sum.
+__device__ __forceinline__ double virial_block_sum(double value)
+{
+	__shared__ double warp_sums[8];
+	int lane = threadIdx.x % 32;
+	int warp = threadIdx.x / 32;
+	for (int offset = 16; offset; offset /= 2)
+		value += __shfl_down_sync(0xffffffff, value, offset);
+	if (lane == 0)
+		warp_sums[warp] = value;
+	__syncthreads();
+	if (warp == 0) {
+		value = lane < 8 ? warp_sums[lane] : 0.0;
+		for (int offset = 4; offset; offset /= 2)
+			value += __shfl_down_sync(0xffffffff, value, offset);
+	}
+	return value;
+}
+
+extern "C" __global__ void pppm_mesh_virial_partials(
+	const float2* rho, const float* weight, size_t modes, double* partials)
+{
+	double sum = 0.0;
+	for (size_t k = blockIdx.x * blockDim.x + threadIdx.x;
+	     k < modes; k += gridDim.x * blockDim.x) {
+		float2 mode = rho[k];
+		double re = mode.x, im = mode.y;
+		sum += (double)weight[k] * (re * re + im * im);
+	}
+	sum = virial_block_sum(sum);
+	if (threadIdx.x == 0)
+		partials[blockIdx.x] = sum;
+}
+
+extern "C" __global__ void pppm_add_mesh_virial(
+	const double* partials, int count, int particles, float* virial_potential)
+{
+	// Each block reduces at most 256 cached partials and writes its own particles.
+	__shared__ double share;
+	double sum = virial_block_sum(threadIdx.x < count ? partials[threadIdx.x] : 0.0);
+	if (threadIdx.x == 0)
+		share = sum / particles;
+	__syncthreads();
+	for (size_t i = blockIdx.x * blockDim.x + threadIdx.x;
+	     i < particles; i += gridDim.x * blockDim.x)
+		virial_potential[2*i] = (float)(virial_potential[2*i] + share);
+}
+'''
 
 
 _PPPM_SRC = r'''
@@ -259,6 +349,9 @@ extern "C" __global__ void pppm_gather_cubic(
 	if (include_energy)
 	{
 		const float inv_sqrt_pi = 0.5641895835477563f;
+		// The mesh contains each charge's Gaussian self interaction. Remove
+		// it once here, before the separate bonded-pair exclusion correction.
+		// Charges are in elementary units; coulomb_eff already includes 1/epsilonr.
 		float self_u = coulomb_eff * kappa * inv_sqrt_pi * qi * qi;
 		virial_potential[i*2+1] += 0.5f * qi * phi_i - self_u;
 	}
@@ -368,9 +461,11 @@ class pppm:
 		self.k_excl = None
 		self.grid = None
 		self._last_box = None
+		self._window_deconvolve = None
 		self.d_rho = None
 		self.d_phi = None
 		self.d_green = None
+		self.d_virial_weight = None
 		self.d_excl_pairs = None
 		self.excl_count = 0
 		self.nblocks = math.ceil(int(self.info.npa) / self.block_size)
@@ -380,62 +475,75 @@ class pppm:
 		if self.cp is None:
 			self.cp = import_cupy("PPPM electrostatics")
 			self.mod = self.cp.RawModule(code=_PPPM_SRC, options=('--use_fast_math',))
+			self.k_green = self.cp.RawKernel(_GREEN_SRC, "pppm_update_green", options=("--fmad=false",))
 			self.k_assign = self.mod.get_function("pppm_assign_cubic")
 			self.k_gather = self.mod.get_function("pppm_gather_cubic")
 			self.k_excl = self.mod.get_function("pppm_exclusion_long_correction")
+			virial_module = self.cp.RawModule(code=_VIRIAL_SRC)
+			self.k_virial_partials = virial_module.get_function("pppm_mesh_virial_partials")
+			self.k_add_virial = virial_module.get_function("pppm_add_mesh_virial")
 			if self._excl_pairs_host.shape[0] > 0:
 				self.d_excl_pairs = self.cp.asarray(self._excl_pairs_host, dtype=self.cp.int32)
 				self.excl_count = int(self._excl_pairs_host.shape[0])
 		return self.cp
 
-	def _sinc(self, x):
-		cp = self.cp
-		ax = cp.abs(x)
-		return cp.where(ax < 1.0e-7, cp.ones_like(x), cp.sin(x) / x)
-
 	def _build_green(self, box, grid):
-		cp = self.cp
 		nx, ny, nz = grid
-		lx, ly, lz = box
-		vol = float(lx * ly * lz)
-		mesh_count = float(nx * ny * nz)
-		kx = (2.0 * math.pi * cp.fft.fftfreq(nx, d=lx / nx)).astype(cp.float32)
-		ky = (2.0 * math.pi * cp.fft.fftfreq(ny, d=ly / ny)).astype(cp.float32)
-		kz = (2.0 * math.pi * cp.fft.rfftfreq(nz, d=lz / nz)).astype(cp.float32)
-		k2 = (kx[:, None, None] * kx[:, None, None]
-		      + ky[None, :, None] * ky[None, :, None]
-		      + kz[None, None, :] * kz[None, None, :])
-		mask = k2 > 0.0
-		green = cp.zeros(k2.shape, dtype=cp.float32)
-		base = (mesh_count / vol) * (4.0 * math.pi * self.coulomb_eff)
-		k2_safe = cp.where(mask, k2, cp.ones_like(k2))
-		val = base * cp.exp(-k2_safe / np.float32(4.0 * self.kappa * self.kappa)) / k2_safe
-		if self.deconvolve:
-			wx = self._sinc(0.5 * kx * np.float32(lx / nx))[:, None, None]
-			wy = self._sinc(0.5 * ky * np.float32(ly / ny))[None, :, None]
-			wz = self._sinc(0.5 * kz * np.float32(lz / nz))[None, None, :]
-			window2 = (wx * wy * wz) ** np.float32(8.0)
-			val = val / cp.maximum(window2, np.float32(1.0e-8))
-		green[mask] = val[mask]
-		green[0, 0, 0] = np.float32(0.0)
-		return green
+		mesh_count = nx * ny * nz
+		size = self.d_green.size
+		self.k_green(((size + 255) // 256,), (256,), (
+			np.int32(nx), np.int32(ny), np.int32(nz),
+			*(np.float64(2.0 * math.pi / length) for length in box),
+			np.float32(mesh_count * 4.0 * math.pi * self.coulomb_eff / math.prod(box)),
+			np.float32(4.0 * self.kappa**2), np.float32(1.0 / (6.0 * mesh_count)),
+			self.d_window, self.d_green, self.d_virial_weight))
 
 	def _ensure_mesh(self):
 		cp = self._ensure()
 		box = tuple(float(x) for x in self.info.box[:3])
 		grid = _normalize_grid(self.grid_request, box, self.mesh_spacing)
-		if self.d_rho is not None and self.grid == grid and self._last_box == box:
+		if self.grid != grid:
+			nx, ny, nz = grid
+			spectrum = (nx, ny, nz // 2 + 1)
+			self.d_rho = cp.empty(grid, dtype=cp.float32)
+			self.d_phi = cp.empty_like(self.d_rho)
+			self.d_green = cp.empty(spectrum, dtype=cp.float32)
+			self.d_virial_weight = cp.empty_like(self.d_green)
+			blocks = min(256, (self.d_green.size + 255) // 256)
+			self.d_virial_partials = cp.empty(blocks, dtype=cp.float64)
+			self.grid = grid
+			self._last_box = None
+		if self._window_deconvolve != self.deconvolve or self._last_box is None:
+			nx, ny, nz = grid
+			# k * dx / 2 = pi * mode / n, independent of the current box.
+			if self.deconvolve:
+				modes = np.concatenate((np.fft.fftfreq(nx), np.fft.fftfreq(ny), np.fft.rfftfreq(nz)))
+				window = np.sinc(modes).astype(np.float32)
+			else:
+				window = np.ones(nx + ny + nz // 2 + 1, dtype=np.float32)
+			self.d_window = cp.asarray(window)
+			self._window_deconvolve = self.deconvolve
+			self._last_box = None
+		if self._last_box == box:
 			return
-		self.grid = grid
+		self._build_green(box, grid)
 		self._last_box = box
-		self.d_rho = cp.zeros(grid, dtype=cp.float32)
-		self.d_phi = cp.zeros(grid, dtype=cp.float32)
-		self.d_green = self._build_green(box, grid)
 		if _sp.ENABLED:
 			_sp.set_meta("pppm_grid", "%d,%d,%d" % grid)
 			_sp.set_meta("pppm_kappa", float(self.kappa))
 			_sp.set_meta("pppm_mesh_spacing", float(self.mesh_spacing))
 			_sp.set_meta("pppm_exclusion_pairs", int(self.excl_count))
+
+	def _add_mesh_virial(self, rho_k, vp):
+		# The equal shares are bookkeeping for the global scalar pressure.
+		# Self energy has zero volume derivative at fixed kappa. Excluded
+		# pairs contribute their own virial in the exclusion correction.
+		partials = self.d_virial_partials
+		particles = int(self.info.npa)
+		self.k_virial_partials((partials.size,), (256,), (
+			self.cp.ascontiguousarray(rho_k), self.d_virial_weight, np.uint64(rho_k.size), partials))
+		self.k_add_virial((min(256, (particles + 255) // 256),), (256,), (
+			partials, np.int32(partials.size), np.int32(particles), vp))
 
 	def _need_energy(self):
 		cp = getattr(self.info, "compute_properties", None)
@@ -493,6 +601,12 @@ class pppm:
 		               np.float32(self.coulomb_eff), np.float32(self.kappa),
 		               include_energy, force, vp))
 		if _t.ENABLED: _t.gpu_end("pppm_gather")
+
+		if include_energy and self.info.npa > 0:
+			if _lt.LAUNCH: _lt.launch("pppm_virial")
+			if _t.ENABLED: _t.gpu_begin("pppm_virial")
+			self._add_mesh_virial(rho_k, vp)
+			if _t.ENABLED: _t.gpu_end("pppm_virial")
 
 		if self.excl_count > 0:
 			eg = ((self.excl_count + self.block_size - 1) // self.block_size,)

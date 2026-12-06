@@ -2,7 +2,7 @@
 PYGAMD - Python GPU-Accelerated Molecular Dynamics Software
 VERSION 1
 COPYRIGHT
-	PYGAMD Copyright (c) (2021) You-Liang Zhu, Zhong-Yuan Lu
+	PYGAMD Copyright (c) (2025) You-Liang Zhu
 LICENSE
 	This program is a free software: you can redistribute it and/or
 	modify it under the terms of the GNU General Public License.
@@ -20,11 +20,12 @@ DISCLAIMER
 	from its use. We also have no responsibility for providing the
 	service of functional extension of this program to general users.
 USER OBLIGATION
-	If any results obtained with PYGAMD are published in the scientific
+	If any results obtained with PyGAMD are published in the scientific
 	literature, the users have an obligation to distribute this program
-	and acknowledge our efforts by citing the paper "Y.-L. Zhu, H. Liu,
-	Z.-W. Li, H.-J. Qian, G. Milano, and Z.-Y. Lu, J. Comput. Chem. 2013,
-	34, 2197-2211" in their article.
+	and acknowledge our efforts by citing the paper "J. Xu, S. Guo, M. Zhen,
+	Z. Yu, Y. Zhu, G. Milano, and Z. Lu, PyGAMD: Python graphics processing
+	unit accelerated molecular dynamics software, MGE Adv. 2025, 3, e70019"
+	in their article.
 CORRESPONDENCE
 	Dr. You-Liang Zhu
 	Email: ylzhu@pygamd.com
@@ -39,6 +40,10 @@ per dihedral (index-based connectivity i-j-k-l).  No numba.
 Built-ins:
     periodic: U = k*(1 - cos(phi - phi0)), param [k, phi0_deg], proper only.
     harmonic: legacy pygamd-numba harmonic, param [k, t0_deg], proper/improper.
+    amber_cosine: GALAMOST four-term proper / second-term improper cosine.
+        param [c1,c2,c3,c4,t1_deg,t2_deg,t3_deg,t4_deg], no extra factor 1/2.
+    opls_cosine: GALAMOST proper OPLS, param [C0,C1,C2,C3,C4,t0_deg].
+        Common phase shift, alternating cosine signs, no extra factor 1/2.
 
 Custom device potentials are created with pygamd.potentials.dihedral_raw(...).  They
 use the same ABI as pygamd-numba: func(cos_abcd, sin_abcd, param, fp).  For
@@ -47,6 +52,7 @@ custom dihedrals the backend appends term id to param internally:
 '''
 
 import math
+from numbers import Integral
 import numpy as np
 
 from pygamd.profiler import prof
@@ -60,6 +66,8 @@ from pygamd.backend.cupy.topology import get_dihedral_topology
 
 _DIHEDRAL_KERNEL_TEMPLATE = r'''
 %(device_code)s
+typedef %(bond_real)s bond_real;
+typedef %(improper_real)s improper_real;
 
 extern "C" __global__ void %(kernel_name)s(
 		const int    ndih,
@@ -82,9 +90,9 @@ extern "C" __global__ void %(kernel_name)s(
 		int term = %(term_expr)s;
 
 		float bxh = bx * 0.5f, byh = by * 0.5f, bzh = bz * 0.5f;
-		float ab0 = pos[ia*4+0]-pos[ib*4+0], ab1 = pos[ia*4+1]-pos[ib*4+1], ab2 = pos[ia*4+2]-pos[ib*4+2];
-		float cb0 = pos[ic*4+0]-pos[ib*4+0], cb1 = pos[ic*4+1]-pos[ib*4+1], cb2 = pos[ic*4+2]-pos[ib*4+2];
-		float dc0 = pos[id*4+0]-pos[ic*4+0], dc1 = pos[id*4+1]-pos[ic*4+1], dc2 = pos[id*4+2]-pos[ic*4+2];
+		bond_real ab0 = (bond_real)pos[ia*4+0]-pos[ib*4+0], ab1 = (bond_real)pos[ia*4+1]-pos[ib*4+1], ab2 = (bond_real)pos[ia*4+2]-pos[ib*4+2];
+		bond_real cb0 = (bond_real)pos[ic*4+0]-pos[ib*4+0], cb1 = (bond_real)pos[ic*4+1]-pos[ib*4+1], cb2 = (bond_real)pos[ic*4+2]-pos[ib*4+2];
+		bond_real dc0 = (bond_real)pos[id*4+0]-pos[ic*4+0], dc1 = (bond_real)pos[id*4+1]-pos[ic*4+1], dc2 = (bond_real)pos[id*4+2]-pos[ic*4+2];
 		if      (ab0 >=  bxh) ab0 -= bx; else if (ab0 < -bxh) ab0 += bx;
 		if      (ab1 >=  byh) ab1 -= by; else if (ab1 < -byh) ab1 += by;
 		if      (ab2 >=  bzh) ab2 -= bz; else if (ab2 < -bzh) ab2 += bz;
@@ -106,6 +114,7 @@ extern "C" __global__ void %(kernel_name)s(
 		if (term == 0)
 		{
 			float cbm0 = -cb0, cbm1 = -cb1, cbm2 = -cb2;
+			%(proper_cbm_wrap)s
 			float aa0 = ab1*cbm2 - ab2*cbm1, aa1 = ab2*cbm0 - ab0*cbm2, aa2 = ab0*cbm1 - ab1*cbm0;
 			float bb0 = dc1*cbm2 - dc2*cbm1, bb1 = dc2*cbm0 - dc0*cbm2, bb2 = dc0*cbm1 - dc1*cbm0;
 			float aa_rsq = aa0*aa0 + aa1*aa1 + aa2*aa2;
@@ -113,8 +122,8 @@ extern "C" __global__ void %(kernel_name)s(
 			float g_rsq = cbm0*cbm0 + cbm1*cbm1 + cbm2*cbm2;
 			float g_r = sqrtf(g_rsq);
 			float g_rinv = (g_r > 0.0f) ? 1.0f / g_r : 0.0f;
-			float aa_rsqinv = (aa_rsq > 0.0f) ? 1.0f / aa_rsq : 0.0f;
-			float bb_rsqinv = (bb_rsq > 0.0f) ? 1.0f / bb_rsq : 0.0f;
+			float aa_rsqinv = (aa_rsq > %(normal_sq_min)s) ? 1.0f / aa_rsq : 0.0f;
+			float bb_rsqinv = (bb_rsq > %(normal_sq_min)s) ? 1.0f / bb_rsq : 0.0f;
 			float ab_rinv = sqrtf(aa_rsqinv * bb_rsqinv);
 
 			float cos_abcd = (aa0*bb0 + aa1*bb1 + aa2*bb2) * ab_rinv;
@@ -144,45 +153,45 @@ extern "C" __global__ void %(kernel_name)s(
 		}
 		else if (term == 1)
 		{
-			float r1 = rsqrtf(ab0*ab0 + ab1*ab1 + ab2*ab2);
-			float r2 = rsqrtf(cb0*cb0 + cb1*cb1 + cb2*cb2);
-			float r3 = rsqrtf(dc0*dc0 + dc1*dc1 + dc2*dc2);
-			float ss1 = r1 * r1;
-			float ss2 = r2 * r2;
-			float ss3 = r3 * r3;
+			improper_real r1 = %(improper_rsqrt)s(ab0*ab0 + ab1*ab1 + ab2*ab2);
+			improper_real r2 = %(improper_rsqrt)s(cb0*cb0 + cb1*cb1 + cb2*cb2);
+			improper_real r3 = %(improper_rsqrt)s(dc0*dc0 + dc1*dc1 + dc2*dc2);
+			improper_real ss1 = r1 * r1;
+			improper_real ss2 = r2 * r2;
+			improper_real ss3 = r3 * r3;
 
-			float c0 =  (ab0*dc0 + ab1*dc1 + ab2*dc2) * r1 * r3;
-			float c1 =  (ab0*cb0 + ab1*cb1 + ab2*cb2) * r1 * r2;
-			float c2 = -(dc0*cb0 + dc1*cb1 + dc2*cb2) * r3 * r2;
+			improper_real c0 =  (ab0*dc0 + ab1*dc1 + ab2*dc2) * r1 * r3;
+			improper_real c1 =  (ab0*cb0 + ab1*cb1 + ab2*cb2) * r1 * r2;
+			improper_real c2 = -(dc0*cb0 + dc1*cb1 + dc2*cb2) * r3 * r2;
 
-			float s1 = 1.0f - c1*c1;
-			if (s1 < 0.001f) s1 = 0.001f;
+			improper_real s1 = 1.0f - c1*c1;
+			if (s1 < (improper_real)0.001) s1 = (improper_real)0.001;
 			s1 = 1.0f / s1;
-			float s2 = 1.0f - c2*c2;
-			if (s2 < 0.001f) s2 = 0.001f;
+			improper_real s2 = 1.0f - c2*c2;
+			if (s2 < (improper_real)0.001) s2 = (improper_real)0.001;
 			s2 = 1.0f / s2;
 
-			float s12 = sqrtf(s1 * s2);
-			float cos_abcd = (c1*c2 + c0) * s12;
+			improper_real s12 = %(improper_sqrt)s(s1 * s2);
+			improper_real cos_abcd = (c1*c2 + c0) * s12;
 			if (cos_abcd >  1.0f) cos_abcd =  1.0f;
 			if (cos_abcd < -1.0f) cos_abcd = -1.0f;
-			float sin_abcd = sqrtf(1.0f - cos_abcd*cos_abcd);
-			if (sin_abcd < 0.001f) sin_abcd = 0.001f;
+			improper_real sin_abcd = %(improper_sqrt)s(1.0f - cos_abcd*cos_abcd);
+			if (sin_abcd < (improper_real)0.001) sin_abcd = (improper_real)0.001;
 
 			%(improper_func)s(cos_abcd, sin_abcd, pm, fp);
-			float f = -fp[0] / sin_abcd;
+			improper_real f = -fp[0] / sin_abcd;
 			cos_abcd = cos_abcd * f;
 			s12 = s12 * f;
-			float a11 = cos_abcd * ss1 * s1;
-			float a22 = -ss2 * (2.0f*c0*s12 - cos_abcd*(s1+s2));
-			float a33 = cos_abcd * ss3 * s2;
-			float a12 = -r1*r2 * (c1*cos_abcd*s1 + c2*s12);
-			float a13 = -r1*r3 * s12;
-			float a23 =  r2*r3 * (c2*cos_abcd*s2 + c1*s12);
+			improper_real a11 = cos_abcd * ss1 * s1;
+			improper_real a22 = -ss2 * (2.0f*c0*s12 - cos_abcd*(s1+s2));
+			improper_real a33 = cos_abcd * ss3 * s2;
+			improper_real a12 = -r1*r2 * (c1*cos_abcd*s1 + c2*s12);
+			improper_real a13 = -r1*r3 * s12;
+			improper_real a23 =  r2*r3 * (c2*cos_abcd*s2 + c1*s12);
 
-			float ss0 = a22*cb0 + a23*dc0 + a12*ab0;
-			float ssy = a22*cb1 + a23*dc1 + a12*ab1;
-			float ssz = a22*cb2 + a23*dc2 + a12*ab2;
+			improper_real ss0 = a22*cb0 + a23*dc0 + a12*ab0;
+			improper_real ssy = a22*cb1 + a23*dc1 + a12*ab1;
+			improper_real ssz = a22*cb2 + a23*dc2 + a12*ab2;
 
 			ffa0 = a12*cb0 + a13*dc0 + a11*ab0;
 			ffa1 = a12*cb1 + a13*dc1 + a11*ab1;
@@ -232,14 +241,16 @@ def _as_potential(func):
 	if getattr(func, "kind", None) == "dihedral_raw":
 		return func
 	name = _func_name(func)
-	if name in ("periodic", "harmonic"):
+	if name in ("periodic", "harmonic", "amber_cosine", "opls_cosine"):
 		return _potentials.get_dihedral_builtin(name)
 	raise RuntimeError(
-		"CuPy dihedral force supports built-in 'periodic'/'harmonic' or "
+		"CuPy dihedral force supports built-in 'periodic'/'harmonic'/'amber_cosine'/'opls_cosine' or "
 		"a custom pygamd.potentials.dihedral_raw(...); got %r." % (name,))
 
 
 def _term_id(term):
+	if isinstance(term, Integral) and not isinstance(term, (bool, np.bool_)) and term in (0, 1):
+		return int(term)
 	if term == "proper":
 		return 0
 	if term == "improper":
@@ -258,7 +269,7 @@ class dihedral:
 		self.user_nparams = int(self.potential.nparams)
 		self.param_style = getattr(self.potential, "param_style", None)
 		self.proper_only = bool(getattr(self.potential, "proper_only", False))
-		if self.param_style in ("dihedral_periodic", "dihedral_harmonic"):
+		if self.param_style in ("dihedral_periodic", "dihedral_harmonic", "dihedral_amber_cosine", "dihedral_opls_cosine"):
 			self.nparams = int(getattr(self.potential, "device_nparams", self.user_nparams))
 		else:
 			self.nparams = self.user_nparams + 1
@@ -309,6 +320,24 @@ class dihedral:
 			phi0_rad = math.pi * float(param[1]) / 180.0
 			self.params[tid] = [k, math.cos(phi0_rad), math.sin(phi0_rad),
 			                    float(self.cos_factor), float(term_id)]
+		elif self.param_style == "dihedral_opls_cosine":
+			if len(param) != 6:
+				raise ValueError("OPLS cosine expects [C0,C1,C2,C3,C4,t0]; phase in degrees")
+			values = [float(x) for x in param]
+			if not all(math.isfinite(x) and abs(x) <= float(np.finfo(np.float32).max) for x in values):
+				raise ValueError("OPLS cosine parameters must be finite and within float32 range")
+			values[5] = math.radians(values[5])
+			self.params[tid] = values + [float(term_id)]
+		elif self.param_style == "dihedral_amber_cosine":
+			if len(param) != 8:
+				raise ValueError("Amber cosine expects [c1,c2,c3,c4,t1,t2,t3,t4]; phases in degrees")
+			values = [float(x) for x in param]
+			if not all(math.isfinite(x) for x in values):
+				raise ValueError("Amber cosine coefficients and phases must be finite")
+			stored = values + [float(term_id)]
+			if any(abs(x) > np.finfo(np.float32).max for x in stored):
+				raise ValueError("Amber cosine parameters exceed float32 range")
+			self.params[tid] = stored
 		elif self.param_style == "dihedral_harmonic":
 			if len(param) != self.user_nparams:
 				raise RuntimeError("CuPy dihedral harmonic expects 2 parameters [k, t0_deg]; got %d." % len(param))
@@ -330,8 +359,20 @@ class dihedral:
 
 	def _compile(self):
 		term_expr = "(int)(pm[nparams - 1] + 0.5f)" if self.term_from_params else "0"
+		# Amber improper is sensitive to acos(c) near c=+/-1. Use double
+		# bond differences and improper geometry with the double device overload;
+		# legacy potentials retain their original float geometry and ABI.
 		source = _DIHEDRAL_KERNEL_TEMPLATE % {
 			"device_code": self.device_code,
+			"normal_sq_min": "1.0e-5f" if self.param_style == "dihedral_opls_cosine" else "0.0f",
+			"proper_cbm_wrap": ("\n".join(
+				"if (cbm%d >= %sh) cbm%d -= %s; else if (cbm%d < -%sh) cbm%d += %s;" %
+				(i, b, i, b, i, b, i, b) for i, b in enumerate(("bx", "by", "bz")))
+				if self.param_style == "dihedral_opls_cosine" else ""),
+			"bond_real": "double" if self.param_style == "dihedral_amber_cosine" else "float",
+			"improper_real": "double" if self.param_style == "dihedral_amber_cosine" else "float",
+			"improper_rsqrt": "rsqrt" if self.param_style == "dihedral_amber_cosine" else "rsqrtf",
+			"improper_sqrt": "sqrt" if self.param_style == "dihedral_amber_cosine" else "sqrtf",
 			"kernel_name": self.kernel_name,
 			"term_expr": term_expr,
 			"proper_func": self.proper_func,

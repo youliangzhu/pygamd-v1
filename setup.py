@@ -2,7 +2,7 @@
 PYGAMD - Python GPU-Accelerated Molecular Dynamics Software
 VERSION 1
 COPYRIGHT
-	PYGAMD Copyright (c) (2021) You-Liang Zhu, Zhong-Yuan Lu
+	PYGAMD Copyright (c) (2025) You-Liang Zhu
 LICENSE
 	This program is a free software: you can redistribute it and/or 
 	modify it under the terms of the GNU General Public License. 
@@ -20,13 +20,12 @@ DISCLAIMER
 	from its use. We also have no responsibility for providing the 
 	service of functional extension of this program to general users.
 USER OBLIGATION 
-	If any results obtained with PYGAMD are published in the scientific 
+	If any results obtained with PyGAMD are published in the scientific 
 	literature, the users have an obligation to distribute this program 
-	and acknowledge our efforts by citing the paper "Y.-L. Zhu, H. Liu, 
-	Z.-W. Li, H.-J. Qian, G. Milano, and Z.-Y. Lu, J. Comput. Chem. 2013,
-	34, 2197-2211", "J. Xu, S. Guo, M. Zhen, Z. Yu, Y. Zhu, G. Milano,
-	and Z. Lu, PyGAMD: Python graphics processing unit accelerated molecular 
-	dynamics software, MGE Adv. 2025, 3, e70019" in their article.
+	and acknowledge our efforts by citing the paper "J. Xu, S. Guo, M. Zhen, 
+	Z. Yu, Y. Zhu, G. Milano, and Z. Lu, PyGAMD: Python graphics processing 
+	unit accelerated molecular dynamics software, MGE Adv. 2025, 3, e70019" 
+	in their article.
 CORRESPONDENCE
 	Dr. You-Liang Zhu
 	Email: ylzhu@pygamd.com
@@ -40,7 +39,7 @@ with open("README.rst", "r") as fh:
     long_description = fh.read()
 
 setup(name="pygamd",
-    version="1.4.9",
+    version="1.5.0",
     description="Python GPU-Accelerated Molecular Dynamics Software",
     long_description=long_description,
     long_description_content_type="text/x-rst",

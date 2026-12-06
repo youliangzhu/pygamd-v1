@@ -2,7 +2,7 @@
 PYGAMD - Python GPU-Accelerated Molecular Dynamics Software
 VERSION 1
 COPYRIGHT
-	PYGAMD Copyright (c) (2021) You-Liang Zhu, Zhong-Yuan Lu
+	PYGAMD Copyright (c) (2025) You-Liang Zhu
 LICENSE
 	This program is a free software: you can redistribute it and/or
 	modify it under the terms of the GNU General Public License.
@@ -20,11 +20,12 @@ DISCLAIMER
 	from its use. We also have no responsibility for providing the
 	service of functional extension of this program to general users.
 USER OBLIGATION
-	If any results obtained with PYGAMD are published in the scientific
+	If any results obtained with PyGAMD are published in the scientific
 	literature, the users have an obligation to distribute this program
-	and acknowledge our efforts by citing the paper "Y.-L. Zhu, H. Liu,
-	Z.-W. Li, H.-J. Qian, G. Milano, and Z.-Y. Lu, J. Comput. Chem. 2013,
-	34, 2197-2211" in their article.
+	and acknowledge our efforts by citing the paper "J. Xu, S. Guo, M. Zhen,
+	Z. Yu, Y. Zhu, G. Milano, and Z. Lu, PyGAMD: Python graphics processing
+	unit accelerated molecular dynamics software, MGE Adv. 2025, 3, e70019"
+	in their article.
 CORRESPONDENCE
 	Dr. You-Liang Zhu
 	Email: ylzhu@pygamd.com
@@ -223,6 +224,28 @@ def _read_block_size(default):
 	return b
 
 
+def _pair_charge_threads_per_particle(param_style):
+	"""Coalesce row-major neighbor reads with a power-of-two CUDA thread group.
+
+	Ewald real-space potentials use a warp per particle; the other built-ins
+	use half a warp. Custom device functions retain the scalar launch unless
+	explicitly opted in. Set
+	PYGAMD_PAIR_CHARGE_THREADS_PER_PARTICLE=1 for the original serial kernel.
+	"""
+	default = {"lj_coulomb_erfc": 32, "coulomb_erfc": 32,
+	           "lj_coulomb": 16, "lj_coulomb_shift": 16}.get(param_style, 1)
+	raw = os.environ.get("PYGAMD_PAIR_CHARGE_THREADS_PER_PARTICLE", "")
+	if not raw:
+		return default
+	try:
+		value = int(raw)
+	except ValueError:
+		value = 0
+	if value not in (1, 2, 4, 8, 16, 32):
+		raise ValueError("PYGAMD_PAIR_CHARGE_THREADS_PER_PARTICLE must be 1, 2, 4, 8, 16 or 32")
+	return value
+
+
 _PAIR_CHARGE_KERNEL_TEMPLATE = r'''
 %(device_code)s
 
@@ -284,6 +307,7 @@ extern "C" __global__ void %(kname)s(
 			fp[0] = 0.0f;
 			fp[1] = 0.0f;
 			%(uname)s(rsq, qi, qj, pms, fp);
+%(energy_shift)s
 
 			result0 += fp[0] * dp0;
 			result1 += fp[0] * dp1;
@@ -300,19 +324,156 @@ extern "C" __global__ void %(kname)s(
 '''
 
 
+_PAIR_CHARGE_COOPERATIVE_TEMPLATE = r'''
+%(device_code)s
+
+extern "C" __global__ void %(kname)s(
+		const int npa,
+		const float* __restrict__ pos,
+		const float* __restrict__ charge,
+		const float* __restrict__ params,
+		const float* __restrict__ box,
+		const int ntypes,
+		const int nparams,
+		%(source_arg)sconst int* __restrict__ neighbor_size,
+		const int* __restrict__ neighbor_list,
+		const int nlist_width,
+		float* __restrict__ force%(extra_args)s)
+{
+	const int group_width = %(threads_per_particle)d;
+	const int lane = threadIdx.x & (group_width - 1);
+	const size_t slot = ((size_t)blockIdx.x * blockDim.x + threadIdx.x) / group_width;
+	%(select_source)s
+	float result0 = 0.0f, result1 = 0.0f, result2 = 0.0f;
+%(extra_decl)s
+	if (i >= 0)
+	{
+		float box0 = box[0], box1 = box[1], box2 = box[2];
+		float box0_half = box0 * 0.5f, box1_half = box1 * 0.5f, box2_half = box2 * 0.5f;
+		float pix = pos[i * 4 + 0], piy = pos[i * 4 + 1], piz = pos[i * 4 + 2];
+		float qi = charge[i];
+		int ti = (int)pos[i * 4 + 3];
+		int nsize = neighbor_size[row];
+		for (int ni = lane; ni < nsize; ni += group_width)
+		{
+			%(select_target)s
+			float4 pj = ((const float4*)pos)[j];
+			float dp0 = pix - pj.x, dp1 = piy - pj.y, dp2 = piz - pj.z;
+			float qj = charge[j];
+			int tj = (int)pj.w;
+			if      (dp0 >= box0_half) dp0 -= box0; else if (dp0 < -box0_half) dp0 += box0;
+			if      (dp1 >= box1_half) dp1 -= box1; else if (dp1 < -box1_half) dp1 += box1;
+			if      (dp2 >= box2_half) dp2 -= box2; else if (dp2 < -box2_half) dp2 += box2;
+			float rsq = dp0 * dp0 + dp1 * dp1 + dp2 * dp2;
+			const float* pms = params + (ti + tj * ntypes) * nparams;
+			float fp[2] = {0.0f, 0.0f};
+			%(evaluate_pair)s
+%(energy_shift)s
+			result0 += fp[0] * dp0;
+			result1 += fp[0] * dp1;
+			result2 += fp[0] * dp2;
+%(extra_acc)s
+		}
+	}
+	// Every lane, including padded particles in the last block, participates.
+	// Groups divide a warp and blockDim.x is a multiple of 32. There are no
+	// force atomics: only lane zero adds the reduced contribution to particle i.
+	for (int offset = group_width / 2; offset > 0; offset /= 2)
+	{
+		result0 += __shfl_down_sync(0xffffffffu, result0, offset, group_width);
+		result1 += __shfl_down_sync(0xffffffffu, result1, offset, group_width);
+		result2 += __shfl_down_sync(0xffffffffu, result2, offset, group_width);
+%(extra_reduce)s
+	}
+	if (i >= 0 && lane == 0)
+	{
+		force[i * 3 + 0] = result0 + %(f0)s;
+		force[i * 3 + 1] = result1 + %(f1)s;
+		force[i * 3 + 2] = result2 + %(f2)s;
+%(extra_store)s
+	}
+}
+'''
+
+
+_TILE_EWALD = r'''// Tabulate erfc and differentiate the same cubic for the Coulomb force.
+if (rsq > 0.f && rsq < (uniform ? global_rc2 : pms[4])) {
+    float invr = rsqrtf(rsq), invr2 = invr*invr, invr6 = invr2*invr2*invr2;
+    float x = (uniform ? global_kappa : pms[3])*(rsq*invr);
+    if (x < 8.f) {
+        float u=x*128.f;
+        int bin=(int)u;
+        float t=u-bin;
+        float4 c=spline[bin];
+        float y=((c.w*t+c.z)*t+c.y)*t+c.x;
+        float derivative=((3.f*c.w*t+2.f*c.z)*t+c.y)*128.f;
+        float qq=(uniform ? global_coulomb : pms[2])*qi*qj;
+        fp[0]=invr2*(invr6*(12.f*pms[0]*invr6-6.f*pms[1])+qq*invr*(y-x*derivative));
+        fp[1]=invr6*(pms[0]*invr6-pms[1])+qq*y*invr;
+    } else {
+        lj_coulomb_erfc(rsq, qi, qj, pms, fp);
+    }
+}
+'''
+
+
+def _erfc_spline():
+	"""Cubic Hermite coefficients on [0, 8], with derivative in bin units."""
+	x = np.arange(1025, dtype=np.float64) / 128
+	y = np.array([math.erfc(v) for v in x])
+	dy = -2.0 / (128 * math.sqrt(math.pi)) * np.exp(-x*x)
+	change = np.diff(y)
+	return np.stack((y[:-1], dy[:-1], 3*change-2*dy[:-1]-dy[1:],
+	                 dy[:-1]+dy[1:]-2*change), axis=1).astype(np.float32)
+
+
+def _use_cluster_tiles(info):
+	# Two membership bits share a 32-bit word with the target index.
+	return (info.npa <= (1 << 30)
+	        and os.environ.get("PYGAMD_CLUSTER_FORCE", "tiles").strip().lower() == "tiles"
+	        and _pair_charge_threads_per_particle("lj_coulomb_erfc") == 32)
+
+
 def _as_pair_charge_potential(func):
 	if isinstance(func, str):
-		if func in ("lj_coulomb", "lj_coulomb_erfc", "coulomb_erfc"):
+		if func in ("lj_coulomb", "lj_coulomb_erfc", "coulomb_erfc", "lj_coulomb_shift"):
 			return _potentials.get_pair_charge_builtin(func)
 		raise RuntimeError(
 			"CuPy nonbonded_c currently supports built-in 'lj_coulomb', "
-			"'lj_coulomb_erfc', 'coulomb_erfc' or "
+			"'lj_coulomb_erfc', 'coulomb_erfc', 'lj_coulomb_shift' or "
 			"pygamd.potentials.pair_charge(...); got %r." % (func,))
 	if getattr(func, "kind", None) == "pair_charge":
 		return func
 	raise RuntimeError(
 		"CuPy nonbonded_c requires a built-in charged pair string or a charged pair "
 		"potential from pygamd.potentials.pair_charge(...).")
+
+
+def _shift_coefficients(rcut, rshift, power):
+	"""GALAMOST FA2/FB2/FC2 for an inverse-power potential r**(-power)."""
+	if rcut == 0.0:
+		return 0.0, 0.0, 0.0  # Disabled term.
+	width = rcut - rshift
+	if width == 0.0:
+		return 0.0, 0.0, rcut**(-power)  # GALAMOST's energy-shift-only limit.
+	a = -power * ((power + 4)*rcut - (power + 1)*rshift) / (rcut**(power + 2)*width**2)
+	b = power * ((power + 3)*rcut - (power + 1)*rshift) / (rcut**(power + 2)*width**3)
+	c = rcut**(-power) - a*width**3/3.0 - b*width**4/4.0
+	return a, b, c
+
+
+def _validate_shift_radii(rcut, rshift, neighbor_rcut):
+	if not (math.isfinite(rcut) and math.isfinite(rshift)
+	        and 0.0 <= rshift <= rcut <= neighbor_rcut):
+		raise ValueError("lj_coulomb_shift requires 0 <= rshift <= rcut <= neighbor-list cutoff")
+	if rcut > rshift and np.float32(rcut) == np.float32(rshift):
+		raise ValueError("lj_coulomb_shift smoothing interval is too narrow for float32")
+
+
+def _validate_shift_storage(values):
+	with np.errstate(over='ignore', invalid='ignore'):
+		if not np.isfinite(np.asarray(values, dtype=np.float32)).all():
+			raise ValueError("lj_coulomb_shift coefficients must be finite in float32")
 
 
 class pair_charge:
@@ -348,11 +509,40 @@ class pair_charge:
 		self.user_nparams = int(self.potential.nparams)
 		self.nparams = int(getattr(self.potential, "device_nparams", self.user_nparams))
 		self.param_style = getattr(self.potential, "param_style", None)
+		self.threads_per_particle = _pair_charge_threads_per_particle(self.param_style)
 		self.fast_math = bool(getattr(self.potential, "fast_math", False))
 		self.device_code = self.potential.code
 		self.func_name = self.potential.name
 
 		self.params = [[] for _ in range(self.info.ntypes * self.info.ntypes)]
+		self.parameter_revision = 0
+		self.energy_shift = False
+		self.coulomb_shift_params = None
+
+	def setCoulomb(self, rcut, rshift, epsilonr):
+		"""Set global shifted electrostatics; invalidate captured parameter buffers."""
+		if self.param_style != "lj_coulomb_shift":
+			raise ValueError("setCoulomb requires func='lj_coulomb_shift'")
+		rcut, rshift, epsilonr = float(rcut), float(rshift), float(epsilonr)
+		_validate_shift_radii(rcut, rshift, self.nlist.rcut)
+		if not math.isfinite(epsilonr) or epsilonr <= 0.0:
+			raise ValueError("lj_coulomb_shift epsilonr must be finite and positive")
+		a, b, c = _shift_coefficients(rcut, rshift, 1)
+		stored = [138.935 / epsilonr, rcut*rcut, a, b, c, rshift]
+		_validate_shift_storage(stored)
+		self.coulomb_shift_params = stored
+		self.params = [row[:7] + stored if row else [] for row in self.params]
+		self.parameter_revision += 1
+		self.params_changed = True
+
+	def setEnergy_shift(self, enabled=True):
+		if self.param_style not in ("lj_coulomb", "lj_coulomb_erfc"):
+			raise ValueError("LJ energy shift requires lj_coulomb or lj_coulomb_erfc")
+		if bool(enabled) != self.energy_shift:
+			self.energy_shift = bool(enabled)
+			self.parameter_revision += 1
+			self.kernel_full_add = self.kernel_force_add = None
+			self.kernel_full_write = self.kernel_force_write = None
 
 	def set_fuse_zero_force(self, flag):
 		self.fuse_zero_force_this_step = bool(flag)
@@ -366,7 +556,10 @@ class pair_charge:
 			"kname": kname,
 			"uname": self.func_name,
 		})
-		source = _PAIR_CHARGE_KERNEL_TEMPLATE % {
+		substitutions = {
+			"energy_shift": ("if (rsq < pms[%d]) { float ir2 = 1.0f/pms[%d]; "
+			                 "float ir6 = ir2*ir2*ir2; fp[1] -= ir6*(pms[0]*ir6-pms[1]); }"
+			                 % (self.nparams-1, self.nparams-1)) if self.energy_shift else "",
 			"device_code": pieces["device_code"],
 			"kname": pieces["kname"],
 			"uname": pieces["uname"],
@@ -378,6 +571,36 @@ class pair_charge:
 			"extra_acc": pieces["extra_acc"],
 			"extra_store": pieces["extra_store"],
 		}
+		if self.threads_per_particle == 1:
+			source = _PAIR_CHARGE_KERNEL_TEMPLATE % substitutions
+		else:
+			full = bool(pieces["extra_args"])
+			write = pieces["f0"] == "0.0f"
+			substitutions.update(
+				threads_per_particle=self.threads_per_particle,
+				extra_decl="float result3 = 0.0f, result4 = 0.0f;" if full else "",
+				extra_reduce=("result3 += __shfl_down_sync(0xffffffffu, result3, offset, group_width);\n"
+				              "result4 += __shfl_down_sync(0xffffffffu, result4, offset, group_width);") if full else "",
+				extra_store=(("virial_potential[i * 2 + 0] = result3;\n"
+				              "virial_potential[i * 2 + 1] = result4;") if write else
+				             ("virial_potential[i * 2 + 0] += result3;\n"
+				              "virial_potential[i * 2 + 1] += result4;")) if full else "")
+			if getattr(self.nlist, "tiles", False):
+				substitutions.update(source_arg="int uniform, float global_rc2, float global_kappa, float global_coulomb, "
+				                                "const float4* __restrict__ spline, const int* __restrict__ sources, ",
+				                     evaluate_pair=_TILE_EWALD,
+				                     energy_shift=("if (rsq < (uniform ? global_rc2 : pms[4])) {"
+				                                   " float u = 1.f/(uniform ? global_rc2 : pms[4]); "
+				                                   "float v = u*u*u; fp[1] -= v*(pms[0]*v-pms[1]); }") if self.energy_shift and full else "",
+				                     select_source="int i = slot < npa ? sources[slot] : -1; int row = slot/2;",
+				                     select_target="unsigned entry = neighbor_list[(size_t)row*nlist_width+ni];\n"
+				                                   "            if (!(entry & (1u << (slot & 1)))) continue;\n"
+				                                   "            int j = entry >> 2;")
+			else:
+				substitutions.update(evaluate_pair=self.func_name+"(rsq, qi, qj, pms, fp);",
+				                     source_arg="", select_source="int i = slot < npa ? (int)slot : -1; int row = i;",
+				                     select_target="int j = neighbor_list[(size_t)row*nlist_width+ni];")
+			source = _PAIR_CHARGE_COOPERATIVE_TEMPLATE % substitutions
 		options = ('--use_fast_math',) if self.fast_math else ()
 		try:
 			kernel = self.cp.RawKernel(source, kname, options=options)
@@ -392,10 +615,14 @@ class pair_charge:
 			) from e
 
 	def _build_one(self, suffix, full, write):
-		kname = "pygamd_pair_charge_" + self.func_name + suffix
+		kname = ("cluster_force_" if getattr(self.nlist, "tiles", False) else "pygamd_pair_charge_") + self.func_name + suffix
+		if self.threads_per_particle != 1:
+			kname += "_tpp%d" % self.threads_per_particle
 		return self._compile(kname, _kernel_pieces(full, write))
 
 	def _build_kernels(self):
+		if getattr(self.nlist, "tiles", False) and not hasattr(self, "d_erfc_spline"):
+			self.d_erfc_spline = self.cp.asarray(_erfc_spline())
 		self.kernel_full_add    = self._build_one("_full_add",    full=True,  write=False)
 		self.kernel_force_add   = self._build_one("_force_add",   full=False, write=False)
 		self.kernel_full_write  = self._build_one("_full_write",  full=True,  write=True)
@@ -433,7 +660,22 @@ class pair_charge:
 		idx1 = type_i_id * self.info.ntypes + type_j_id
 		idx2 = type_j_id * self.info.ntypes + type_i_id
 
-		if self.param_style == "lj_coulomb":
+		if self.param_style == "lj_coulomb_shift":
+			if len(param) != 5:
+				raise ValueError("lj_coulomb_shift expects [epsilon, sigma, alpha, rcut, rshift]")
+			epsilon, sigma, alpha, rcut, rshift = map(float, param)
+			_validate_shift_radii(rcut, rshift, self.nlist.rcut)
+			if not all(math.isfinite(x) for x in (epsilon, sigma, alpha)) or epsilon < 0 or sigma < 0:
+				raise ValueError("lj_coulomb_shift requires finite parameters and nonnegative epsilon/sigma")
+			p0 = 4.0 * epsilon * sigma**12
+			p1 = alpha * 4.0 * epsilon * sigma**6
+			abc12 = _shift_coefficients(rcut, rshift, 12)
+			abc6 = _shift_coefficients(rcut, rshift, 6)
+			abc = [p0*a12 - p1*a6 for a12, a6 in zip(abc12, abc6)]
+			stored = [p0, p1, rcut*rcut] + abc + [rshift]
+			stored += self.coulomb_shift_params or [0.0]*6
+			_validate_shift_storage(stored)
+		elif self.param_style == "lj_coulomb":
 			if len(param) != 5:
 				raise RuntimeError("CuPy lj_coulomb expects 5 parameters [epsilon, sigma, alpha, epsilonr, rcut]; got %d." % len(param))
 			epsilon = float(param[0])
@@ -481,6 +723,7 @@ class pair_charge:
 
 		self.params[idx1] = list(stored)
 		self.params[idx2] = list(stored)
+		self.parameter_revision += 1
 		check[idx1] = True
 		check[idx2] = True
 		self.params_changed = True
@@ -488,6 +731,8 @@ class pair_charge:
 	def calculate(self, timestep):
 		if getattr(self.info, "d_charge", None) is None:
 			raise RuntimeError("CuPy nonbonded_c requires per-particle charges in the snapshot.")
+		if self.param_style == "lj_coulomb_shift" and self.coulomb_shift_params is None:
+			raise RuntimeError("lj_coulomb_shift requires setCoulomb(rcut, rshift, epsilonr) before computing")
 		prof.begin("pair_charge_total")
 		prof.count("pair_charge_total")
 		if self.cp is None:
@@ -502,35 +747,16 @@ class pair_charge:
 
 		if self.params_changed:
 			self.h_params = np.asarray(self.params, dtype=np.float32)
+			if getattr(self.nlist, "tiles", False):
+				electro = self.h_params[:, 2:5]
+				self._uniform_ewald = (np.int32(np.all(electro == electro[0])),
+				                       electro[0,2], electro[0,1], electro[0,0])
 			self.d_params = as_cupy_array(self.h_params, ravel=True)
-			self.nblocks = math.ceil(self.info.npa / self.block_size)
+			self.nblocks = math.ceil(self.info.npa * self.threads_per_particle / self.block_size)
 			self.params_changed = False
 
 		self.nlist.calculate(timestep)
-		d_nlist = self.nlist.data.d_neighbor_list
-		d_nlist_size = self.nlist.data.d_neighbor_size
-		nlist_width = int(d_nlist.shape[1])
-
-		pos = self._dev("pos", self.info.d_pos)
-		charge = self._dev("charge", self.info.d_charge)
-		box = self._dev("box", self.info.d_box)
-		force = self._dev("force", self.info.d_force)
-
-		grid = (int(self.nblocks),)
-		block = (int(self.block_size),)
-		common = (
-			np.int32(self.info.npa),
-			pos,
-			charge,
-			self.d_params,
-			box,
-			np.int32(self.info.ntypes),
-			np.int32(self.nparams),
-			d_nlist_size,
-			d_nlist.ravel(),
-			np.int32(nlist_width),
-			force,
-		)
+		grid, block, common = self._graph_common_force_args()
 		need_full = self._need_virial_potential()
 		write = self.fuse_zero_force_this_step
 		if _lt.LAUNCH:
@@ -565,13 +791,29 @@ class pair_charge:
 		return "unsupported"
 
 	def graph_signature(self):
+		if getattr(self.nlist, "tiles", False):
+			nl = self.nlist.data
+			return (id(self.info.d_pos), id(self.info.d_charge), id(self.info.d_force),
+			        self.parameter_revision, id(self.d_params), id(nl.sources), id(nl.sizes),
+			        id(nl.targets), nl.nmax, nl.sources.size, self.block_size)
 		d_nlist = self.nlist.data.d_neighbor_list
 		d_nsize = self.nlist.data.d_neighbor_size
 		return (id(self.info.d_pos), id(self.info.d_charge), id(self.info.d_force),
+		        self.threads_per_particle, self.block_size,
+		        self.parameter_revision,
 		        id(self.d_params), id(d_nlist), id(d_nsize), int(d_nlist.shape[1]),
 		        int(self.info.ntypes), int(self.info.npa))
 
 	def _graph_common_force_args(self):
+		if getattr(self.nlist, "tiles", False):
+			nl = self.nlist.data
+			slots = nl.sources.size
+			args = (np.int32(slots), self._dev("pos", self.info.d_pos),
+			        self._dev("charge", self.info.d_charge), self.d_params,
+			        self._dev("box", self.info.d_box), np.int32(self.info.ntypes),
+			        np.int32(self.nparams), *self._uniform_ewald, self.d_erfc_spline, nl.sources, nl.sizes, nl.targets,
+			        np.int32(nl.nmax), self._dev("force", self.info.d_force))
+			return ((slots*32+self.block_size-1)//self.block_size,), (self.block_size,), args
 		d_nlist = self.nlist.data.d_neighbor_list
 		d_nsize = self.nlist.data.d_neighbor_size
 		nlist_width = int(d_nlist.shape[1])
