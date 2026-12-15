@@ -37,7 +37,7 @@ import os
 import zipfile
 import platform
 
-PYGAMD_VERSION = "1.4.9"
+PYGAMD_VERSION = "1.5.1"
 __version__ = PYGAMD_VERSION
 
 

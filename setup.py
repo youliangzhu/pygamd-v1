@@ -39,7 +39,7 @@ with open("README.rst", "r") as fh:
     long_description = fh.read()
 
 setup(name="pygamd",
-    version="1.5.0",
+    version="1.5.1",
     description="Python GPU-Accelerated Molecular Dynamics Software",
     long_description=long_description,
     long_description_content_type="text/x-rst",
