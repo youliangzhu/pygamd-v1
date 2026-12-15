@@ -5,7 +5,7 @@ Version 1
 ---------
 
 Copyright: Lu and Zhu group
--------------------
+---------------------------
 
 Molecular dynamics is an essential tool in the scientific research on
 colloids, polymers, biomolecules, and etc. ``PYGAMD`` is a platform
