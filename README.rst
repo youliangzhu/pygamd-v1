@@ -1,4 +1,4 @@
-PYGAMD: Python GPU-Accelerated Molecular Dynamics Software
+PYGAMD: Polymer GPU-Accelerated Molecular Dynamics Software
 ==========================================================
 
 Version 1
@@ -9,7 +9,7 @@ Copyright: Lu and Zhu group
 
 Molecular dynamics is an essential tool in the scientific research on
 colloids, polymers, biomolecules, and etc. ``PYGAMD`` is a platform
-based on Python3 Numba where users can define their models and methods
+based on Python3 Cupy where users can define their models and methods
 by themselves. The simulation models could be ranging from all-atom to
 coarse-grained scales.
 
@@ -37,7 +37,7 @@ Hardware: NVIDIA GPU, AMD GPU or DCU.
 
 Dependencies
 
-1. Python3.12 including numba, numpy, and pybind11 packages
+1. Python3.12 including cupy, numpy, and pybind11 packages
 2. NVIDIA CUDA Toolkit 13
 
 
