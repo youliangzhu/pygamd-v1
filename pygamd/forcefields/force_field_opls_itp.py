@@ -46,7 +46,7 @@ from types import MappingProxyType
 import warnings
 
 from ._itp_preprocess import fail, preprocess
-from .force_field_opls_gala import force_set, read_snapshot, _positive
+from .force_field_opls_gala import force_set, read_snapshot, _positive, _ewald_pairs
 
 __all__ = ['itp_force_field', 'force_set', 'read_snapshot', 'LJ_Ewald_force',
            'bond_force_harmonic', 'angle_force_harmonic', 'dihedral_force_OPLS_cosine']
@@ -405,7 +405,7 @@ class itp_force_field:
         return self
 
     def build(self, info, *, rcut, kappa, grid=None, mesh_spacing=.15, epsilonr=1.,
-              exclusion=DEFAULT_EXCLUSIONS, energy_shift=False):
+              exclusion=DEFAULT_EXCLUSIONS, energy_shift=False, coulomb_shift=False, r_switch=None):
         """Build six GPU force terms. ITP [defaults]/[pairtypes] control 1-4 scaling.
 
         energy_shift affects regular LJ only. Explicit 1-4 has no cutoff or
@@ -430,7 +430,8 @@ class itp_force_field:
                                 for values in resolved.pair14_params)
         for values in pair_parameters:
             _numbers(values, 'Converted special-pair parameters')
-        real = _real(info, resolved, rcut, kappa, epsilonr, exclusion, energy_shift)
+        real = _real(info, resolved, rcut, kappa, epsilonr, exclusion, energy_shift,
+                     coulomb_shift, r_switch)
         reciprocal = force.pppm(info, grid=grid, mesh_spacing=mesh_spacing, kappa=kappa,
                                 rcut=rcut, epsilonr=epsilonr, exclusion=exclusion)
         components = dict(real=real, reciprocal=reciprocal)
@@ -454,13 +455,11 @@ def _resolve(info, filename):
     return field.resolve(info)
 
 
-def _real(info, resolved, rcut, kappa, epsilonr, exclusion, energy_shift):
-    from pygamd import force
-    result = force.nonbonded_c(info, rcut, 'lj_coulomb_erfc', exclusion=exclusion)
-    for (a, b), values in resolved.pair_params.items():
-        result.setParams(a, b, [*values, epsilonr, rcut, kappa])
-    result.setEnergy_shift(energy_shift)
-    return result
+def _real(info, resolved, rcut, kappa, epsilonr, exclusion, energy_shift,
+          coulomb_shift=False, r_switch=None):
+    pairs = ((a, b, values) for (a, b), values in resolved.pair_params.items())
+    return _ewald_pairs(info, pairs, rcut, kappa, epsilonr, exclusion,
+                        energy_shift, coulomb_shift, r_switch)
 
 
 def _bonded(info, kind, parameters):
@@ -472,9 +471,9 @@ def _bonded(info, kind, parameters):
 
 
 def LJ_Ewald_force(info, filename, *, rcut, kappa, epsilonr=1.,
-                 exclusion=DEFAULT_EXCLUSIONS, energy_shift=False):
+                 exclusion=DEFAULT_EXCLUSIONS, energy_shift=False, coulomb_shift=False, r_switch=None):
     return _real(info, _resolve(info, filename), _positive(rcut, 'rcut'), _positive(kappa, 'kappa'),
-                 _positive(epsilonr, 'epsilonr'), exclusion, energy_shift)
+                 _positive(epsilonr, 'epsilonr'), exclusion, energy_shift, coulomb_shift, r_switch)
 
 
 def bond_force_harmonic(info, filename):

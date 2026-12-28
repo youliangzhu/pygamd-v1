@@ -126,10 +126,14 @@ class gwvv:
 
 class bd:
 	'''Brownian / Langevin dynamics (CuPy RawKernel, Saru RNG).
-	setParams(type, gamma) sets per-type friction; setT(value) the temperature.'''
+	Use method='lm' for Leimkuhler-Matthews (BAOAB) Langevin NVT.
+	setParams(type, gamma) sets friction in mass/time. temp is k_B T.'''
 
-	def __init__(self, info, group, temp, seed=12345):
-		self.data = integrations.bd.bd(info, _comp_info(info, group), temp, seed)
+	def __init__(self, info, group, temp, seed=12345, method="bd"):
+		if method not in ("bd", "lm"):
+			raise ValueError("integration.bd method must be 'bd' or 'lm'")
+		integrator = integrations.bd.langevin_lm if method == "lm" else integrations.bd.bd
+		self.data = integrator(info, _comp_info(info, group), temp, seed)
 		self.name = "integration"
 		self.subname = "bd"
 

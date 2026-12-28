@@ -124,10 +124,12 @@ class clist:
 		self.dim = np.asarray([int(self.box[0] / self.rcut),
 		                       int(self.box[1] / self.rcut),
 		                       int(self.box[2] / self.rcut)], dtype=np.int32)
-		if self.dim[0] < 3 or self.dim[1] < 3 or self.dim[2] < 3:
+		# With two cells, opposite periodic neighbors coincide. _build_cell_map
+		# deduplicates them and every list builder skips the padded -1 entries.
+		if np.any(self.dim < 2):
 			raise RuntimeError(
-				"CuPy-native MVP clist requires an orthorhombic box of at least "
-				"3*(rcut+rbuff) per dimension (got box=%s, cell dim=%s)."
+				"CuPy clist requires an orthorhombic box of at least "
+				"2*(rcut+rbuff) per dimension (got box=%s, cell dim=%s)."
 				% (self.box.tolist(), self.dim.tolist()))
 		self.width = np.asarray([self.box[0] / float(self.dim[0]),
 		                         self.box[1] / float(self.dim[1]),

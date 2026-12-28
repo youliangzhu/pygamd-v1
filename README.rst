@@ -49,6 +49,8 @@ Citation
    To cite PYGAMD in publications use:
     
    Thanks to Zhongyuan Lu and Youliang Zhu group for providing PYGAMD software in our research work.
+   Or citing the paper "J. Xu, S. Guo, M. Zhen, Z. Yu, Y. Zhu, G. Milano, and Z. Lu, PyGAMD: Python graphics processing
+	unit accelerated molecular dynamics software, MGE Adv. 2025, 3, e70019".
 
 Documentation
 -------------

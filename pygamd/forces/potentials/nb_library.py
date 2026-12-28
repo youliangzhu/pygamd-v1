@@ -98,31 +98,69 @@ __device__ __forceinline__ void %(name)s(float rsq, float qi, float qj,
 
 
 _LJ_COULOMB_ERFC_CHARGE_CODE = r'''
+// Row and tile lists share the LJ switch and the screened Coulomb energy.
+__device__ __forceinline__ void %(name)s_eval(float rsq, float qi, float qj,
+        const float* param, float* fp, float rc2, float kappa, float coulomb_eff,
+        float negative_kappa_sq, float factor, const float4* spline)
+{
+    if (rsq >= rc2 || rsq <= 0.f) return;
+    float rinv = rsqrtf(rsq);
+    float r2inv = rinv * rinv;
+    float r = rsq * rinv;
+    if (param[0] != 0.f)
+    {
+        float r6inv = r2inv * r2inv * r2inv;
+        float repulsion = param[0] * r6inv;
+        float lj_force = 6.f * r2inv * r6inv * (2.f * repulsion - param[1]);
+        float lj_energy = r6inv * (repulsion - param[1]);
+#ifdef PYGAMD_VDW_SWITCH
+        if (param[8] > 0.f && rsq > param[9]) {
+            float t = fminf(1.f, (r - param[7]) * param[8]);
+            float u = 1.f - t;
+            float t2 = t*t, u2 = u*u;
+            float weight = u*u2 * (1.f + 3.f*t + 6.f*t2);
+            // -d(S U)/dr / r includes the derivative of the switch.
+            lj_force = weight*lj_force + lj_energy*(30.f*t2*u2*param[8])*rinv;
+            lj_energy *= weight;
+        }
+#endif
+#ifdef PYGAMD_LJ_SHIFT
+        lj_energy -= param[5];  // zero for switched pairs
+#endif
+        fp[0] = lj_force;
+        fp[1] = lj_energy;
+    }
+    if (qi != 0.f && qj != 0.f) {
+        float qq = coulomb_eff * qi * qj;
+        float x = kappa * r;
+        float screened, derivative;
+        if (spline && x < 8.f) {
+            // Differentiate the same cubic Hermite interpolant used for erfc.
+            float u = x * 128.f;
+            int bin = (int)u;
+            float t = u - bin;
+            float4 c = spline[bin];
+            screened = (((c.w*t+c.z)*t+c.y)*t+c.x)*rinv;
+            derivative = -kappa * ((3.f*c.w*t+2.f*c.z)*t+c.y)*128.f;
+        } else {
+            float gaussian = expf(negative_kappa_sq*rsq);
+            screened = gaussian * erfcxf(x) * rinv;
+            derivative = factor * gaussian;
+        }
+        fp[0] += qq * r2inv * (screened + derivative);
+#ifdef PYGAMD_COULOMB_SHIFT
+        screened -= param[6];
+#endif
+        fp[1] += qq * screened;
+    }
+}
+
 __device__ __forceinline__ void %(name)s(float rsq, float qi, float qj,
         const float* param, float* fp)
 {
-    float lj1 = param[0];
-    float lj2 = param[1];
-    float coulomb_eff = param[2];
     float kappa = param[3];
-    float rcutsq = param[4];
-    if (rsq < rcutsq && rsq > 0.0f)
-    {
-        const float inv_sqrt_pi = 0.5641895835477563f;
-        float r2inv = 1.0f / rsq;
-        float rinv = sqrtf(r2inv);
-        float r = rsq * rinv;
-        float r6inv = r2inv * r2inv * r2inv;
-        float qiqj = qi * qj;
-        float kr = kappa * r;
-        float erfc_kr = erfcf(kr);
-        float exp_kr2 = expf(-kr * kr);
-        float coul_f = coulomb_eff * qiqj *
-            (erfc_kr * r2inv * rinv + 2.0f * kappa * inv_sqrt_pi * exp_kr2 * r2inv);
-        float coul_u = coulomb_eff * qiqj * erfc_kr * rinv;
-        fp[0] = r2inv * r6inv * (12.0f * lj1 * r6inv - 6.0f * lj2) + coul_f;
-        fp[1] = r6inv * (lj1 * r6inv - lj2) + coul_u;
-    }
+    %(name)s_eval(rsq, qi, qj, param, fp, param[4], kappa, param[2],
+                  -kappa*kappa, 1.1283791670955126f*kappa, nullptr);
 }
 '''
 
@@ -235,7 +273,7 @@ def lj_coulomb_erfc(name="lj_coulomb_erfc", fast_math=False):
 
 	Use this with pygamd.force.pppm(...) for the reciprocal-space term.
 	setParams order:
-	    [epsilon, sigma, alpha, epsilonr, rcut, kappa]
+	    [epsilon, sigma, alpha, epsilonr, rcut, kappa, optional_r_switch]
 	The RawKernel receives converted device params:
 	    [lj1, lj2, 138.935/epsilonr, kappa, rcut^2]
 	"""

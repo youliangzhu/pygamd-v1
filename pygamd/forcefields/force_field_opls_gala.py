@@ -205,7 +205,8 @@ class gala_force_field:
         return self
 
     def build(self, info, *, rcut, kappa, grid=None, mesh_spacing=.15,
-              epsilonr=1., exclusion=DEFAULT_EXCLUSIONS, pair14=(2., 2.), energy_shift=True):
+              epsilonr=1., exclusion=DEFAULT_EXCLUSIONS, pair14=(2., 2.), energy_shift=True,
+              coulomb_shift=False, r_switch=None):
         """Construct LJ/Ewald, PPPM, harmonic, OPLS and explicit 1–4 terms.
 
         pair14 is (vdw_divisor, coulomb_divisor), or a dictionary mapping each
@@ -213,6 +214,7 @@ class gala_force_field:
         virial. No charge conversion occurs; attach forces with add_to().
         energy_shift affects ordinary LJ only; explicit 1-4 LJ is unshifted
         unless enabled on the returned pair14 force with set_energy_shift(True).
+        r_switch takes precedence over the LJ shift. coulomb_shift affects erfc energy only.
         """
         self.validate(info)
         rcut = _positive(rcut, 'rcut')
@@ -236,7 +238,8 @@ class gala_force_field:
         scales = {name: self._divisors(values) for name, values in raw_scales.items()}
         from pygamd import force
         real = LJ_Ewald_force(info, self, rcut=rcut, kappa=kappa, epsilonr=epsilonr,
-                            exclusion=exclusion, energy_shift=energy_shift)
+                            exclusion=exclusion, energy_shift=energy_shift,
+                            coulomb_shift=coulomb_shift, r_switch=r_switch)
         reciprocal = force.pppm(info, grid=grid, mesh_spacing=mesh_spacing,
                                 kappa=kappa, rcut=rcut, epsilonr=epsilonr, exclusion=exclusion)
         components = dict(real=real, reciprocal=reciprocal)
@@ -272,9 +275,9 @@ def _field(filename):
 
 
 def LJ_Ewald_force(info, filename, *, rcut, kappa, epsilonr=1.,
-                 exclusion=DEFAULT_EXCLUSIONS, energy_shift=False):
-    """Create the PyGAMD real-space LJ + erfc Coulomb term from explicit pairs."""
-    from pygamd import force
+                 exclusion=DEFAULT_EXCLUSIONS, energy_shift=False,
+                 coulomb_shift=False, r_switch=None):
+    """Real-space LJ + erfc. A common r_switch enables a quintic LJ potential switch."""
     field = _field(filename)
     rcut, kappa, epsilonr = (_positive(v, n) for v, n in [(rcut, 'rcut'), (kappa, 'kappa'), (epsilonr, 'epsilonr')])
     selected = []
@@ -283,10 +286,20 @@ def LJ_Ewald_force(info, filename, *, rcut, kappa, epsilonr=1.,
         if key not in field.pair_params:
             raise ValueError('Missing nonbonded parameters for '+str(key))
         selected.append((a, b, field.pair_params[key]))
+    return _ewald_pairs(info, selected, rcut, kappa, epsilonr, exclusion,
+                        energy_shift, coulomb_shift, r_switch)
+
+
+def _ewald_pairs(info, selected, rcut, kappa, epsilonr, exclusion, energy_shift, coulomb_shift, r_switch):
+    from pygamd import force
     result = force.nonbonded_c(info, rcut, 'lj_coulomb_erfc', exclusion=exclusion)
     for a, b, values in selected:
-        result.setParams(a, b, [*values, epsilonr, rcut, kappa])
+        params = [*values, epsilonr, rcut, kappa]
+        if r_switch is not None:
+            params.append(r_switch)
+        result.setParams(a, b, params)
     result.setEnergy_shift(energy_shift)
+    result.setCoulombShift(coulomb_shift)
     return result
 
 

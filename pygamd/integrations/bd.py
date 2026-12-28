@@ -263,7 +263,7 @@ class bd:
 		tag = self._dev("tag", self.info.d_tag)
 		dt = np.float32(self.info.dt)
 		T = np.float32(self._get_T(timestep))
-		seed = np.uint32((self.seed + int(timestep)) & 0xffffffff)
+		seed = self._step_seed(timestep)
 		grid = (int(self.nblocks),); block = (int(self.block_size),)
 		prof.begin("rawbd_secondstep")
 		if _lt.LAUNCH: _lt.launch("integrator_bd")
@@ -327,10 +327,13 @@ class bd:
 		# by graph_prepare_replay(timestep), so VariantLinear does not force fallback.
 		return float(self._get_T(0))
 
+	def _step_seed(self, timestep):
+		return np.uint32((int(self.seed) + int(timestep)) & 0xffffffff)
+
 	def graph_prepare_replay(self, timestep):
 		d_seed = self._ensure_graph_seed()
 		d_temp = self._ensure_graph_temp()
-		seed = np.uint32((int(self.seed) + int(timestep)) & 0xffffffff)
+		seed = self._step_seed(timestep)
 		T = np.float32(self._get_T(timestep))
 		d_seed.fill(seed)
 		d_temp.fill(T)
@@ -345,7 +348,7 @@ class bd:
 	def graph_signature(self):
 		temp_mode = "variant_temperature" if self._temp_is_variant() else "static_temperature"
 		temp_sig = id(self.temp) if self._temp_is_variant() else float(self.graph_target_value())
-		return ("bd", int(self.nme), int(self.block_size), float(self.info.dt),
+		return (self.graph_name, int(self.nme), int(self.block_size), float(self.info.dt),
 		        temp_mode, temp_sig, float(self.graph_target_value()), int(self.seed), int(self.info.dimension),
 		        id(self._dev("pos", self.info.d_pos)), id(self._dev("vel", self.info.d_vel)),
 		        id(self._dev("force", self.info.d_force)), id(self._dev("image", self.info.d_image)),
@@ -380,3 +383,135 @@ class bd:
 		self.k_second_graph(grid, block, (np.int32(self.nme), member, pos, vel, force, tag,
 		                                 self.d_params, self.d_graph_seed, self.d_graph_temp,
 		                                 np.int32(self.info.dimension), dt))
+
+
+_LM_SRC = r'''
+// Two-seed Saru stream used by GALAMOST LangevinNVT (saruprngCUDA.h).
+/*
+ * Copyright (c) 2008 Steve Worley < m a t h g e e k@(my last name).com >
+ *
+ * Permission to use, copy, modify, and distribute this software for any
+ * purpose with or without fee is hereby granted, provided that the above
+ * copyright notice and this permission notice appear in all copies.
+ *
+ * THE SOFTWARE IS PROVIDED "AS IS" AND THE AUTHOR DISCLAIMS ALL WARRANTIES
+ * WITH REGARD TO THIS SOFTWARE INCLUDING ALL IMPLIED WARRANTIES OF
+ * MERCHANTABILITY AND FITNESS. IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR
+ * ANY SPECIAL, DIRECT, INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES
+ * WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS, WHETHER IN AN
+ * ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF
+ * OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
+ */
+struct LangevinRng {
+    unsigned x, y;
+    __device__ LangevinRng(unsigned seed, unsigned tag) {
+        tag += seed << 16;
+        seed += tag << 11;
+        tag += (int)seed >> 7;
+        seed ^= (int)tag >> 3;
+        tag *= 0xA5366B4Du;
+        tag ^= tag >> 10;
+        tag ^= (int)tag >> 19;
+        seed += tag ^ 0x6d2d4e11u;
+        x = 0x79dedea3u * (seed ^ ((int)seed >> 14));
+        y = (x + tag) ^ ((int)x >> 8);
+        x += y * (y ^ 0xdddf97f5u);
+        y = 0xABCB96F7u + (y >> 1);
+    }
+    __device__ float uniform() {
+        x = 0x4beb5d59u*x + 0x2600e1f7u;
+        y += 0x8009d14bu + (((int)y >> 31) & 0xda879addu);
+        unsigned v = (x ^ (x >> 26)) + y;
+        return (int)((v ^ (v >> 20))*0x6957f5a7u) * 2.3283064365386963e-10f + 0.5f;
+    }
+    __device__ float gaussian() {
+        float a, b, radius2;
+        do {
+            a = 2.f*uniform() - 1.f;
+            b = 2.f*uniform() - 1.f;
+            radius2 = a*a + b*b;
+        } while (radius2 >= 1.f || radius2 == 0.f);
+        return a * sqrtf(-2.f*logf(radius2)/radius2);
+    }
+};
+
+extern "C" __global__ void lm_first(int n, const int* member, float* pos, float* vel,
+    const float* force, int* image, const float* box, const int* tag, const float* gamma,
+    int dimension, float dt, unsigned seed, float temperature,
+    const unsigned* seed_ptr, const float* temp_ptr)
+{
+    int t = blockIdx.x * blockDim.x + threadIdx.x;
+    if (t >= n) return;
+    if (seed_ptr) {
+        seed = seed_ptr[0];
+        temperature = temp_ptr[0];
+    }
+    int i = member[t];
+    LangevinRng rng(seed, tag[i]);
+    float mass = vel[4*i+3];
+    float decay = expf(-gamma[(int)pos[4*i+3]] * dt / mass);
+    float noise = sqrtf((1.f - decay*decay) * temperature / mass);
+    float half_dt = 0.5f * dt;
+    for (int axis = 0; axis < dimension; ++axis) {
+        int j = 4*i + axis, k = 3*i + axis;
+        float v = vel[j] + (half_dt / mass)*force[k];
+        float r = pos[j] + half_dt*v;
+        v = decay*v + noise*rng.gaussian();
+        r += half_dt*v;
+        float length = box[axis];
+        if (r >= 0.5f*length) { r -= length; ++image[k]; }
+        else if (r < -0.5f*length) { r += length; --image[k]; }
+        pos[j] = r;
+        vel[j] = v;
+    }
+}
+
+extern "C" __global__ void lm_second(int n, const int* member, float* vel,
+    const float* force, int dimension, float dt)
+{
+    int t = blockIdx.x * blockDim.x + threadIdx.x;
+    if (t >= n) return;
+    int i = member[t];
+    float kick = 0.5f * dt / vel[4*i+3];
+    for (int axis = 0; axis < dimension; ++axis)
+        vel[4*i+axis] += kick * force[3*i+axis];
+}
+'''
+
+
+class langevin_lm(bd):
+	"""BAOAB splitting with per-type drag and a tag-stable Gaussian random stream."""
+	graph_name = "langevin_lm"
+
+	def _ensure(self):
+		if self.cp is None:
+			self.cp = import_cupy("Langevin LM")
+			module = self.cp.RawModule(code=_LM_SRC)
+			self.k_first = module.get_function("lm_first")
+			self.k_second_graph = module.get_function("lm_second")
+
+	def _step_seed(self, timestep):
+		return np.uint32((self.seed + 2*int(timestep)) & 0xffffffff)
+
+	def _first(self, seed, temperature, seed_ptr, temp_ptr):
+		info = self.info
+		self._ensure_params_device()
+		self.k_first((self.nblocks,), (self.block_size,), (
+			np.int32(self.nme), self.ci.ps.d_member, info.d_pos, info.d_vel, info.d_force,
+			info.d_image, info.d_box, info.d_tag, self.d_params, np.int32(info.dimension),
+			np.float32(info.dt), seed, temperature, seed_ptr, temp_ptr))
+
+	def firststep(self, timestep):
+		self._first(self._step_seed(timestep), np.float32(self._get_T(timestep)), np.uint64(0), np.uint64(0))
+
+	def graph_firststep(self):
+		self._first(np.uint32(0), np.float32(0), self.d_graph_seed, self.d_graph_temp)
+
+	def secondstep(self, timestep):
+		self.graph_secondstep()
+
+	def graph_secondstep(self):
+		info = self.info
+		self.k_second_graph((self.nblocks,), (self.block_size,), (
+			np.int32(self.nme), self.ci.ps.d_member, info.d_vel, info.d_force,
+			np.int32(info.dimension), np.float32(info.dt)))

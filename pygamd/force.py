@@ -128,6 +128,18 @@ class nonbonded_c:
 	def setEnergy_shift(self, enabled=True):
 		self.data.setEnergy_shift(enabled)
 
+	def setCoulombShift(self, enable=True):
+		"""Shift the erfc potential to zero at each pair cutoff, leaving forces intact."""
+		self.data.setCoulombShift(enable)
+
+	def setVdwSwitch(self, enable=True):
+		"""Switch LJ for pairs with a seventh lj_coulomb_erfc parameter r_switch."""
+		self.data.setVdwSwitch(enable)
+
+	def setDispersionEnerPres(self, enable, average_c6=0., r_switch=0., r_cut=0.):
+		"""Switched 3D LJ tail for energy and pressure, using non-excluded mean C6."""
+		self.data.setDispersionEnerPres(enable, average_c6, r_switch, r_cut)
+
 	def setCoulomb(self, rcut, rshift, epsilonr):
 		"""For lj_coulomb_shift: global Coulomb cutoff, smoothing radius, dielectric."""
 		self.data.setCoulomb(rcut, rshift, epsilonr)

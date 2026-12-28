@@ -229,11 +229,13 @@ class itp_force_field:
         return self
 
     def build(self, info, *, rcut, kappa, grid=None, mesh_spacing=.15, epsilonr=1.,
-              exclusion=('bond', 'angle', 'dihedral'), energy_shift=True):
+              exclusion=('bond', 'angle', 'dihedral'), energy_shift=True,
+              coulomb_shift=False, r_switch=None):
         from pygamd import force
         parameters = self.resolve(info)
         real = LJ_Ewald_force(info, self, rcut=rcut, kappa=kappa, epsilonr=epsilonr,
-                              exclusion=exclusion, energy_shift=energy_shift)
+                              exclusion=exclusion, energy_shift=energy_shift,
+                              coulomb_shift=coulomb_shift, r_switch=r_switch)
         components = dict(real=real, reciprocal=force.pppm(info, grid=grid, mesh_spacing=mesh_spacing,
                           kappa=kappa, rcut=rcut, epsilonr=epsilonr, exclusion=exclusion))
         for kind, factory in [('bond', bond_force_harmonic), ('angle', angle_force_harmonic),
@@ -264,10 +266,11 @@ def _field(filename):
 
 
 def LJ_Ewald_force(info, filename, *, rcut, kappa, epsilonr=1.,
-                   exclusion=('bond', 'angle', 'dihedral'), energy_shift=False):
+                   exclusion=('bond', 'angle', 'dihedral'), energy_shift=False,
+                   coulomb_shift=False, r_switch=None):
     resolved = _field(filename).resolve(info)
     return _opls._real(info, resolved, _opls._positive(rcut, 'rcut'), _opls._positive(kappa, 'kappa'),
-                       _opls._positive(epsilonr, 'epsilonr'), exclusion, energy_shift)
+                       _opls._positive(epsilonr, 'epsilonr'), exclusion, energy_shift, coulomb_shift, r_switch)
 
 
 def bond_force_harmonic(info, filename):
